@@ -264,6 +264,24 @@ def parse_linuxdo_cookies(cookies_data: dict[str, Any] | list[Any] | str | None)
 	return {k: v for k, v in parse_cookies(normalized).items() if k and v}
 
 
+def _describe_cookie_shape(raw: str | None) -> str:
+	"""返回不含明文的 Cookie 格式特征，便于排查配置错误。"""
+	if not raw:
+		return 'empty'
+	lines = len(raw.splitlines())
+	has_tab = '\t' in raw
+	has_json_brace = '{' in raw or '[' in raw
+	flags = [
+		f'len={len(raw)}',
+		f'lines={lines}',
+		f'has_eq={"=" in raw}',
+		f'has_semi={";" in raw}',
+		f'has_tab={has_tab}',
+		f'has_json_brace={has_json_brace}',
+	]
+	return ', '.join(flags)
+
+
 @dataclass
 class LinuxDoAccount:
 	"""Linux.do 账号配置。"""
@@ -496,7 +514,11 @@ def load_linuxdo_accounts() -> list[LinuxDoAccount] | None:
 		persist_profile=True,
 	)
 	if not account.has_cookies() and not account.has_credentials():
-		print('ERROR: LINUXDO_COOKIES 格式无效且未提供有效的用户名和密码')
+		shape = _describe_cookie_shape(cookies_str)
+		print(
+			'ERROR: LINUXDO_COOKIES 格式无效且未提供有效的用户名和密码 '
+			f'({shape})。请使用 "name=value" 格式，例如: _t=你的_t值; _forum_session=你的_forum_session值'
+		)
 		return None
 	return [account]
 

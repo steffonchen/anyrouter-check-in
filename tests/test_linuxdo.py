@@ -443,8 +443,7 @@ async def test_linuxdo_checkin_main_exits_and_notifies(monkeypatch, tmp_path):
 
 	assert exc_info.value.code == 0
 	assert len(pushed) == 1
-	assert pushed[0][0] == 'AnyRouter | Linux.do Check-in'
-	assert 'AnyRouter' in pushed[0][0]
+	assert pushed[0][0] == 'Linux.do Check-in'
 	assert '阅读 3 篇话题' in pushed[0][1]
 	assert json.loads(visited_file.read_text(encoding='utf-8')) == {'主号': ['42']}
 
@@ -464,6 +463,18 @@ async def test_linuxdo_checkin_main_exits_and_notifies(monkeypatch, tmp_path):
 	assert exc_fail.value.code == 1
 	assert len(pushed) == 1
 	assert '[FAIL] 主号' in pushed[0][1]
+
+
+def test_invalid_raw_cookie_prints_redacted_hint(monkeypatch, capsys):
+	_clear_linuxdo_env(monkeypatch)
+	secret_value = 'super_secret_raw_session_token_value'
+	monkeypatch.setenv('LINUXDO_COOKIES', secret_value)
+
+	assert load_linuxdo_accounts() is None
+	out = capsys.readouterr().out
+	assert 'has_eq=False' in out
+	assert '_t=' in out
+	assert secret_value not in out
 
 
 def test_parse_linuxdo_cookies_supports_multiple_browser_formats():

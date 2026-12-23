@@ -51,7 +51,7 @@ async def main() -> None:
 	if not accounts:
 		error_msg = '[FAILED] 无法加载 Linux.do 账号配置，任务终止'
 		print(error_msg)
-		notify.push_message('AnyRouter | Linux.do Check-in Alert', error_msg, msg_type='text')
+		notify.push_message('Linux.do Check-in Alert', error_msg, msg_type='text')
 		sys.exit(1)
 
 	settings = load_linuxdo_browse_settings()
@@ -106,7 +106,7 @@ async def main() -> None:
 
 	notify_content = '\n\n'.join(sections)
 	print('\n' + notify_content)
-	notify.push_message('AnyRouter | Linux.do Check-in', notify_content, msg_type='text')
+	notify.push_message('Linux.do Check-in', notify_content, msg_type='text')
 
 	sys.exit(0 if success_count > 0 else 1)
 
