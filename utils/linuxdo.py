@@ -196,19 +196,87 @@ def _parse_bool_value(value: Any, default: bool) -> bool:
 	return default
 
 
+def parse_linuxdo_cookies(cookies_data: dict[str, Any] | list[Any] | str | None) -> dict[str, str]:
+	"""解析 Linux.do Cookies，兼容标准 Header 串、JSON 对象/数组与 DevTools Tab 表格复制文本。"""
+	if cookies_data is None:
+		return {}
+
+	if isinstance(cookies_data, dict):
+		return {
+			str(k).strip(): str(v).strip()
+			for k, v in cookies_data.items()
+			if k is not None and str(k).strip() and v is not None and str(v).strip()
+		}
+
+	if isinstance(cookies_data, list):
+		result: dict[str, str] = {}
+		for item in cookies_data:
+			if not isinstance(item, dict):
+				continue
+			name = str(item.get('name') or '').strip()
+			value = str(item.get('value') or '').strip()
+			if name and value:
+				result[name] = value
+		return result
+
+	if not isinstance(cookies_data, str):
+		return {}
+
+	text = cookies_data.strip()
+	if not text:
+		return {}
+
+	if text.lower().startswith('cookie:'):
+		text = text[7:].strip()
+
+	# 1. JSON 对象或 Cookie 插件导出的 JSON 数组
+	if (text.startswith('{') and text.endswith('}')) or (text.startswith('[') and text.endswith(']')):
+		try:
+			parsed_json = json.loads(text)
+			if isinstance(parsed_json, (dict, list)):
+				parsed = parse_linuxdo_cookies(parsed_json)
+				if parsed:
+					return parsed
+		except json.JSONDecodeError:
+			pass
+
+	# 2. Chrome DevTools Application -> Cookies 表格全选复制（Tab 分隔多行）
+	if '\t' in text:
+		tab_cookies: dict[str, str] = {}
+		for raw_line in text.splitlines():
+			line = raw_line.strip()
+			if not line or '\t' not in line:
+				continue
+			parts = [p.strip() for p in raw_line.split('\t')]
+			if len(parts) < 2:
+				continue
+			name, value = parts[0], parts[1]
+			if not name or not value:
+				continue
+			if name.lower() == 'name' and value.lower() == 'value':
+				continue
+			tab_cookies[name] = value
+		if tab_cookies:
+			return tab_cookies
+
+	# 3. 标准分号分隔（或逐行 name=value）
+	normalized = text.replace('\r\n', ';').replace('\n', ';')
+	return {k: v for k, v in parse_cookies(normalized).items() if k and v}
+
+
 @dataclass
 class LinuxDoAccount:
 	"""Linux.do 账号配置。"""
 
 	name: str
-	cookies: dict[str, str] | str | None = None
+	cookies: dict[str, Any] | list[Any] | str | None = None
 	username: str | None = None
 	password: str | None = None
 	use_proxy: bool = False
 	persist_profile: bool = True
 
 	def parsed_cookies(self) -> dict[str, str]:
-		return parse_cookies(self.cookies)
+		return parse_linuxdo_cookies(self.cookies)
 
 	def has_cookies(self) -> bool:
 		return bool(self.parsed_cookies())

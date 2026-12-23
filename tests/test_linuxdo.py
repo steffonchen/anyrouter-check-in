@@ -23,6 +23,7 @@ from utils.linuxdo import (
 	load_visited_topics,
 	parse_connect_html,
 	parse_connect_snapshot,
+	parse_linuxdo_cookies,
 	read_single_topic,
 	record_visited_topic,
 	save_visited_topics,
@@ -442,7 +443,8 @@ async def test_linuxdo_checkin_main_exits_and_notifies(monkeypatch, tmp_path):
 
 	assert exc_info.value.code == 0
 	assert len(pushed) == 1
-	assert pushed[0][0] == 'Linux.do Check-in'
+	assert pushed[0][0] == 'AnyRouter | Linux.do Check-in'
+	assert 'AnyRouter' in pushed[0][0]
 	assert '阅读 3 篇话题' in pushed[0][1]
 	assert json.loads(visited_file.read_text(encoding='utf-8')) == {'主号': ['42']}
 
@@ -462,6 +464,38 @@ async def test_linuxdo_checkin_main_exits_and_notifies(monkeypatch, tmp_path):
 	assert exc_fail.value.code == 1
 	assert len(pushed) == 1
 	assert '[FAIL] 主号' in pushed[0][1]
+
+
+def test_parse_linuxdo_cookies_supports_multiple_browser_formats():
+	# 1. 标准 Cookie header 串（含 Cookie: 前缀和换行）
+	assert parse_linuxdo_cookies('Cookie: _t=abc; _forum_session=xyz\nfoo=bar') == {
+		'_t': 'abc',
+		'_forum_session': 'xyz',
+		'foo': 'bar',
+	}
+
+	# 2. JSON 对象字符串
+	assert parse_linuxdo_cookies('{"_t": "tok1", "_forum_session": "sess1"}') == {
+		'_t': 'tok1',
+		'_forum_session': 'sess1',
+	}
+
+	# 3. Cookie 插件导出的 JSON 数组
+	exported = json.dumps(
+		[
+			{'name': '_t', 'value': 'tok2', 'domain': '.linux.do'},
+			{'name': '_forum_session', 'value': 'sess2', 'domain': 'linux.do'},
+			{'name': 'empty_val', 'value': ''},
+		]
+	)
+	assert parse_linuxdo_cookies(exported) == {'_t': 'tok2', '_forum_session': 'sess2'}
+
+	# 4. Chrome DevTools Application -> Cookies 表格全选复制（Tab 分隔）
+	devtools_tsv = 'Name\tValue\tDomain\tPath\n_t\ttok3\tlinux.do\t/\n_forum_session\tsess3\tlinux.do\t/\n'
+	assert parse_linuxdo_cookies(devtools_tsv) == {'_t': 'tok3', '_forum_session': 'sess3'}
+
+	# 5. 非法纯文本应返回空字典
+	assert parse_linuxdo_cookies('just-a-random-string-without-equals') == {}
 
 
 def test_parse_connect_snapshot_handles_partial_and_badge_text():
