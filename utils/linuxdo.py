@@ -1,0 +1,1295 @@
+"""Linux.do 自动登录、拟人阅读与 Connect 进度解析模块。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import re
+import time
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urljoin, urlsplit
+
+from utils.browser import (
+	launch_login_context,
+	load_browser_login_settings,
+	prepare_browser_page,
+	save_login_screenshot,
+)
+from utils.config import parse_cookies
+from utils.debug import debug_print
+
+if TYPE_CHECKING:
+	from playwright.async_api import BrowserContext, Page
+
+LINUXDO_HOME_URL = 'https://linux.do/'
+LINUXDO_LOGIN_URL = 'https://linux.do/login'
+LINUXDO_CONNECT_URL = 'https://connect.linux.do/'
+LINUXDO_DOMAIN = '.linux.do'
+
+DEFAULT_VISITED_FILE = 'linuxdo_visited.json'
+MAX_VISITED_TOPICS = 1500
+TOPIC_LIST_PATHS = ('/latest', '/new', '/top')
+
+CF_CHALLENGE_RE = re.compile(
+	r'just a moment|checking your browser|verify you are human|attention required|请稍候|正在验证',
+	re.I,
+)
+TOPIC_ID_RE = re.compile(r'/t/(?:[^/]+/)?(\d+)')
+TRUST_LEVEL_RE = re.compile(r'信任级别\s*(\d+)')
+NUMBER_RE = re.compile(r'([0-9]+(?:\.[0-9]+)?)')
+
+_LINUXDO_READY_JS = """() => {
+	const title = document.title || '';
+	const text = (document.body?.innerText || '').slice(0, 600);
+	if (/just a moment|checking your browser|verify you are human|attention required|请稍候/i.test(title + ' ' + text)) {
+		return false;
+	}
+	return Boolean(
+		document.querySelector('#main-outlet, .topic-list, #login-form, #login-account-name, #current-user, .tl3-ring, table')
+	);
+}"""
+
+_CHECK_LOGIN_JS = """async () => {
+	try {
+		const resp = await fetch('/session/current.json', { credentials: 'same-origin' });
+		if (resp.ok) {
+			const data = await resp.json();
+			const user = data && data.current_user;
+			if (user && user.username) {
+				return { loggedIn: true, username: String(user.username) };
+			}
+		}
+	} catch (e) {}
+
+	const currentUserEl = document.querySelector('#current-user, .header-dropdown-toggle.current-user');
+	if (currentUserEl) {
+		const img = currentUserEl.querySelector('img[alt], img[title]');
+		const name = img ? (img.getAttribute('alt') || img.getAttribute('title') || '').trim() : '';
+		return { loggedIn: true, username: name || null };
+	}
+	return { loggedIn: false, username: null };
+}"""
+
+_EXTRACT_TOPICS_JS = """() => {
+	const rows = document.querySelectorAll('.topic-list-item, .latest-topic-list-item');
+	const items = [];
+	const seen = new Set();
+	for (const row of rows) {
+		const link = row.querySelector('a.title, a.raw-topic-link');
+		if (!link || !link.href) continue;
+		if (seen.has(link.href)) continue;
+		seen.add(link.href);
+		items.push({
+			url: link.href,
+			title: (link.textContent || '').trim(),
+		});
+	}
+	const nextLink = document.querySelector('a[rel="next"], .pagination a.next, .load-more-topics a');
+	return {
+		topics: items,
+		nextUrl: nextLink && nextLink.href ? nextLink.href : null,
+	};
+}"""
+
+_TOPIC_METRICS_JS = """() => {
+	const posts = [...document.querySelectorAll('.topic-post')].filter((el) => el.querySelector('.cooked')).length;
+	const scrollHeight = document.documentElement.scrollHeight || document.body.scrollHeight || 0;
+	const atBottom = window.scrollY + window.innerHeight >= scrollHeight - 150;
+	return { posts, scrollHeight, atBottom };
+}"""
+
+_CONNECT_SNAPSHOT_JS = """() => {
+	const rings = [];
+	document.querySelectorAll('.tl3-ring').forEach((ring) => {
+		const label = (ring.querySelector('.tl3-ring-label')?.textContent || '').trim();
+		const current = (ring.querySelector('.tl3-ring-current')?.textContent || '').trim();
+		const target = (ring.querySelector('.tl3-ring-target')?.textContent || '').trim();
+		const circle = ring.querySelector('.tl3-ring-circle');
+		const met = circle ? circle.classList.contains('met') : null;
+		if (label || current) {
+			rings.push({ label, current, target, met });
+		}
+	});
+
+	const userEl = document.querySelector('.user-menu-info .text-primary');
+	const user = userEl ? userEl.textContent.trim() : null;
+
+	let trustText = null;
+	const infoDivs = document.querySelectorAll('.user-menu-info > div');
+	if (infoDivs.length >= 2) {
+		trustText = (infoDivs[1].textContent || '').trim();
+	}
+
+	const badgeEl = document.querySelector('.card-header .badge');
+	const badge = badgeEl ? badgeEl.textContent.trim() : null;
+	const badgeMet = badgeEl
+		? badgeEl.classList.contains('badge-success') || badgeEl.classList.contains('met')
+		: null;
+
+	const tableRows = [];
+	document.querySelectorAll('table tr').forEach((row) => {
+		const cells = [...row.querySelectorAll('td')].map((td) => (td.textContent || '').trim());
+		if (cells.length >= 3) {
+			tableRows.push(cells.slice(0, 3));
+		}
+	});
+
+	return { rings, user, trustText, badge, badgeMet, tableRows };
+}"""
+
+
+def _env_bool(name: str, default: bool) -> bool:
+	raw = os.getenv(name)
+	if raw is None or not raw.strip():
+		return default
+	return raw.strip().lower() not in {'0', 'false', 'no', 'off'}
+
+
+def _env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
+	raw = os.getenv(name)
+	if raw is None or not raw.strip():
+		value = default
+	else:
+		try:
+			value = int(raw.strip())
+		except ValueError:
+			print(f'[WARN] Invalid integer for {name}: {raw!r}, using default {default}')
+			value = default
+	if minimum is not None:
+		value = max(minimum, value)
+	if maximum is not None:
+		value = min(maximum, value)
+	return value
+
+
+def _env_float(name: str, default: float, *, minimum: float | None = None, maximum: float | None = None) -> float:
+	raw = os.getenv(name)
+	if raw is None or not raw.strip():
+		value = default
+	else:
+		try:
+			value = float(raw.strip())
+		except ValueError:
+			print(f'[WARN] Invalid float for {name}: {raw!r}, using default {default}')
+			value = default
+	if minimum is not None:
+		value = max(minimum, value)
+	if maximum is not None:
+		value = min(maximum, value)
+	return value
+
+
+def _parse_bool_value(value: Any, default: bool) -> bool:
+	if isinstance(value, bool):
+		return value
+	if isinstance(value, str):
+		stripped = value.strip().lower()
+		if stripped in {'1', 'true', 'yes', 'on'}:
+			return True
+		if stripped in {'0', 'false', 'no', 'off'}:
+			return False
+	return default
+
+
+@dataclass
+class LinuxDoAccount:
+	"""Linux.do 账号配置。"""
+
+	name: str
+	cookies: dict[str, str] | str | None = None
+	username: str | None = None
+	password: str | None = None
+	use_proxy: bool = False
+	persist_profile: bool = True
+
+	def parsed_cookies(self) -> dict[str, str]:
+		return parse_cookies(self.cookies)
+
+	def has_cookies(self) -> bool:
+		return bool(self.parsed_cookies())
+
+	def has_credentials(self) -> bool:
+		return bool(self.username and self.password)
+
+
+@dataclass(frozen=True)
+class LinuxDoBrowseSettings:
+	"""Linux.do 拟人阅读参数（整合 AutoReader 3.6 随机节奏策略）。"""
+
+	browse_enabled: bool = True
+	max_topics: int = 10
+	max_duration_minutes: float = 8.0
+	scroll_interval_min_ms: int = 1200
+	scroll_interval_max_ms: int = 2600
+	scroll_step_min_px: int = 300
+	scroll_step_max_px: int = 600
+	random_pause_chance: float = 0.15
+	random_pause_min_ms: int = 2000
+	random_pause_max_ms: int = 6000
+	bottom_wait_seconds: float = 4.0
+	max_scrolls_per_topic: int = 25
+	like_probability: float = 0.0
+	visited_file: Path = Path(DEFAULT_VISITED_FILE)
+
+	def next_scroll_step(self) -> int:
+		lo = min(self.scroll_step_min_px, self.scroll_step_max_px)
+		hi = max(self.scroll_step_min_px, self.scroll_step_max_px)
+		return random.randint(lo, hi)  # nosec B311
+
+	def next_scroll_delay_seconds(self) -> float:
+		lo = min(self.scroll_interval_min_ms, self.scroll_interval_max_ms)
+		hi = max(self.scroll_interval_min_ms, self.scroll_interval_max_ms)
+		delay_ms = random.randint(lo, hi)  # nosec B311
+		if self.random_pause_chance > 0 and random.random() < self.random_pause_chance:  # nosec B311
+			plo = min(self.random_pause_min_ms, self.random_pause_max_ms)
+			phi = max(self.random_pause_min_ms, self.random_pause_max_ms)
+			delay_ms += random.randint(plo, phi)  # nosec B311
+		return delay_ms / 1000.0
+
+	def next_bottom_wait_seconds(self) -> float:
+		base = max(0.5, self.bottom_wait_seconds)
+		return random.uniform(base, base * 2.0)  # nosec B311
+
+
+@dataclass
+class ConnectMetric:
+	"""Connect 页面单条信任级别进度指标。"""
+
+	label: str
+	current: str
+	target: str | None = None
+	met: bool | None = None
+
+
+@dataclass
+class ConnectProgress:
+	"""connect.linux.do 信任级别进度摘要。"""
+
+	user: str | None = None
+	trust_level: str | None = None
+	badge: str | None = None
+	badge_met: bool | None = None
+	metrics: list[ConnectMetric] = field(default_factory=list)
+	source: str = 'unknown'
+
+	def has_data(self) -> bool:
+		return bool(self.metrics or self.user or self.trust_level or self.badge)
+
+
+@dataclass
+class BrowseStats:
+	"""单次浏览阅读统计。"""
+
+	topics_read: int = 0
+	posts_seen: int = 0
+	likes_given: int = 0
+	elapsed_seconds: float = 0.0
+	stopped_reason: str = ''
+
+
+@dataclass
+class LinuxDoRunResult:
+	"""单个 Linux.do 账号的执行结果。"""
+
+	account_name: str
+	success: bool
+	auth_method: str | None = None
+	logged_in_user: str | None = None
+	browse_stats: BrowseStats | None = None
+	connect_progress: ConnectProgress | None = None
+	error: str | None = None
+
+
+def load_linuxdo_browse_settings() -> LinuxDoBrowseSettings:
+	"""从环境变量加载浏览参数，兼容旧版 BROWSE_ENABLED。"""
+	if os.getenv('LINUXDO_BROWSE_ENABLED') is not None:
+		browse_enabled = _env_bool('LINUXDO_BROWSE_ENABLED', True)
+	else:
+		browse_enabled = _env_bool('BROWSE_ENABLED', True)
+
+	interval_min = _env_int('LINUXDO_SCROLL_INTERVAL_MIN_MS', 1200, minimum=300, maximum=60000)
+	interval_max = _env_int('LINUXDO_SCROLL_INTERVAL_MAX_MS', 2600, minimum=300, maximum=60000)
+	if interval_max < interval_min:
+		interval_min, interval_max = interval_max, interval_min
+
+	step_min = _env_int('LINUXDO_SCROLL_STEP_MIN_PX', 300, minimum=50, maximum=5000)
+	step_max = _env_int('LINUXDO_SCROLL_STEP_MAX_PX', 600, minimum=50, maximum=5000)
+	if step_max < step_min:
+		step_min, step_max = step_max, step_min
+
+	pause_min = _env_int('LINUXDO_RANDOM_PAUSE_MIN_MS', 2000, minimum=0, maximum=60000)
+	pause_max = _env_int('LINUXDO_RANDOM_PAUSE_MAX_MS', 6000, minimum=0, maximum=60000)
+	if pause_max < pause_min:
+		pause_min, pause_max = pause_max, pause_min
+
+	visited_file = Path(os.getenv('LINUXDO_VISITED_FILE', DEFAULT_VISITED_FILE).strip() or DEFAULT_VISITED_FILE)
+
+	return LinuxDoBrowseSettings(
+		browse_enabled=browse_enabled,
+		max_topics=_env_int('LINUXDO_MAX_TOPICS', 10, minimum=0, maximum=200),
+		max_duration_minutes=_env_float('LINUXDO_MAX_DURATION_MINUTES', 8.0, minimum=0.5, maximum=120.0),
+		scroll_interval_min_ms=interval_min,
+		scroll_interval_max_ms=interval_max,
+		scroll_step_min_px=step_min,
+		scroll_step_max_px=step_max,
+		random_pause_chance=_env_float('LINUXDO_RANDOM_PAUSE_CHANCE', 0.15, minimum=0.0, maximum=1.0),
+		random_pause_min_ms=pause_min,
+		random_pause_max_ms=pause_max,
+		bottom_wait_seconds=_env_float('LINUXDO_BOTTOM_WAIT_SECONDS', 4.0, minimum=0.5, maximum=30.0),
+		max_scrolls_per_topic=_env_int('LINUXDO_MAX_SCROLLS_PER_TOPIC', 25, minimum=1, maximum=200),
+		like_probability=_env_float('LINUXDO_LIKE_PROBABILITY', 0.0, minimum=0.0, maximum=1.0),
+		visited_file=visited_file,
+	)
+
+
+def load_linuxdo_accounts() -> list[LinuxDoAccount] | None:
+	"""加载 Linux.do 账号配置。
+
+	优先级：
+	1. LINUXDO_ACCOUNTS（JSON 数组，支持多账号）
+	2. 单账号环境变量 LINUXDO_COOKIES / LINUXDO_USERNAME / LINUXDO_PASSWORD（兼容旧版 USERNAME / PASSWORD）
+	"""
+	default_use_proxy = _env_bool('LINUXDO_USE_PROXY', False)
+	accounts_raw = os.getenv('LINUXDO_ACCOUNTS', '').strip()
+
+	if accounts_raw:
+		try:
+			payload = json.loads(accounts_raw)
+		except json.JSONDecodeError as exc:
+			print(f'ERROR: LINUXDO_ACCOUNTS JSON 解析失败: {exc}')
+			return None
+
+		if not isinstance(payload, list) or not payload:
+			print('ERROR: LINUXDO_ACCOUNTS 必须为非空 JSON 数组 [...]')
+			return None
+
+		accounts: list[LinuxDoAccount] = []
+		for index, item in enumerate(payload):
+			if not isinstance(item, dict):
+				print(f'ERROR: LINUXDO_ACCOUNTS 第 {index + 1} 项必须是 JSON 对象')
+				return None
+
+			raw_name = item.get('name')
+			if 'name' in item and (not isinstance(raw_name, str) or not raw_name.strip()):
+				print(f'ERROR: LINUXDO_ACCOUNTS 第 {index + 1} 项 name 不能为空')
+				return None
+			name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'LinuxDo {index + 1}'
+
+			username_val = item.get('username') or item.get('email')
+			password_val = item.get('password')
+			username = username_val.strip() if isinstance(username_val, str) and username_val.strip() else None
+			password = password_val if isinstance(password_val, str) and password_val else None
+
+			account = LinuxDoAccount(
+				name=name,
+				cookies=item.get('cookies'),
+				username=username,
+				password=password,
+				use_proxy=_parse_bool_value(item.get('use_proxy'), default_use_proxy),
+				persist_profile=_parse_bool_value(item.get('persist_profile'), True),
+			)
+			if not account.has_cookies() and not account.has_credentials():
+				print(f'ERROR: LINUXDO_ACCOUNTS 第 {index + 1} 项至少需要 cookies 或 username+password')
+				return None
+			accounts.append(account)
+
+		return accounts
+
+	cookies_str = os.getenv('LINUXDO_COOKIES', '').strip() or None
+	username = os.getenv('LINUXDO_USERNAME', '').strip() or None
+	password = os.getenv('LINUXDO_PASSWORD', '') or None
+
+	# 仅在未配置任何 LINUXDO_* 凭据且旧版 USERNAME+PASSWORD 成对存在时启用兼容，避免误读系统 USERNAME 变量。
+	if not cookies_str and not username and not password:
+		legacy_user = os.getenv('USERNAME', '').strip()
+		legacy_pass = os.getenv('PASSWORD', '')
+		if legacy_user and legacy_pass:
+			username = legacy_user
+			password = legacy_pass
+
+	if not cookies_str and not (username and password):
+		print(
+			'ERROR: 未找到 Linux.do 账号配置，请设置 LINUXDO_ACCOUNTS 或 LINUXDO_COOKIES / LINUXDO_USERNAME + LINUXDO_PASSWORD'
+		)
+		return None
+
+	display_name = username or 'LinuxDo 1'
+	account = LinuxDoAccount(
+		name=display_name,
+		cookies=cookies_str,
+		username=username,
+		password=password,
+		use_proxy=default_use_proxy,
+		persist_profile=True,
+	)
+	if not account.has_cookies() and not account.has_credentials():
+		print('ERROR: LINUXDO_COOKIES 格式无效且未提供有效的用户名和密码')
+		return None
+	return [account]
+
+
+def extract_topic_id(url: str) -> str:
+	"""从 Linux.do 话题 URL 中提取数字话题 ID。"""
+	match = TOPIC_ID_RE.search(url or '')
+	return match.group(1) if match else ''
+
+
+def load_visited_topics(path: Path) -> dict[str, list[str]]:
+	"""加载按账号分桶的已读话题 ID 记录。"""
+	if not path.exists():
+		return {}
+	try:
+		raw = json.loads(path.read_text(encoding='utf-8'))
+	except Exception as exc:
+		print(f'[WARN] 读取已读记录失败 ({path}): {exc}')
+		return {}
+
+	if isinstance(raw, list):
+		return {'default': [str(item) for item in raw if item]}
+	if isinstance(raw, dict):
+		result: dict[str, list[str]] = {}
+		for key, value in raw.items():
+			if isinstance(key, str) and isinstance(value, list):
+				result[key] = [str(item) for item in value if item][-MAX_VISITED_TOPICS:]
+		return result
+	return {}
+
+
+def save_visited_topics(path: Path, visited_map: dict[str, list[str]]) -> None:
+	"""保存已读话题记录到 JSON 文件。"""
+	try:
+		if path.parent and str(path.parent) not in {'', '.'}:
+			path.parent.mkdir(parents=True, exist_ok=True)
+		trimmed = {k: v[-MAX_VISITED_TOPICS:] for k, v in visited_map.items()}
+		path.write_text(json.dumps(trimmed, ensure_ascii=False, indent=2), encoding='utf-8')
+	except Exception as exc:
+		print(f'[WARN] 保存已读记录失败 ({path}): {exc}')
+
+
+def record_visited_topic(visited: list[str], topic_id: str, max_items: int = MAX_VISITED_TOPICS) -> list[str]:
+	"""去重追加已读话题 ID 并限制最大保存数量。"""
+	if not topic_id:
+		return visited
+	if topic_id not in visited:
+		visited.append(topic_id)
+	if len(visited) > max_items:
+		return visited[-max_items:]
+	return visited
+
+
+def _parse_number(text: str) -> float | None:
+	cleaned = text.replace(',', '').strip()
+	match = NUMBER_RE.search(cleaned)
+	if not match:
+		return None
+	try:
+		return float(match.group(1))
+	except ValueError:
+		return None
+
+
+def _compute_met(current_text: str, target_text: str | None, explicit_met: bool | None) -> bool | None:
+	if explicit_met is not None:
+		return explicit_met
+	if not target_text:
+		return None
+	cur = _parse_number(current_text)
+	tgt = _parse_number(target_text)
+	if cur is None or tgt is None:
+		return None
+	return cur >= tgt
+
+
+def parse_connect_snapshot(snapshot: dict[str, Any]) -> ConnectProgress | None:
+	"""将页面采集到的 Connect DOM 快照转为结构化进度（兼容新版 .tl3-ring 与旧版 table）。"""
+	if not isinstance(snapshot, dict):
+		return None
+
+	user = snapshot.get('user')
+	user_str = user.strip() if isinstance(user, str) and user.strip() else None
+
+	trust_level: str | None = None
+	trust_text = snapshot.get('trustText')
+	if isinstance(trust_text, str):
+		match = TRUST_LEVEL_RE.search(trust_text)
+		if match:
+			trust_level = match.group(1)
+
+	badge_raw = snapshot.get('badge')
+	badge = badge_raw.strip() if isinstance(badge_raw, str) and badge_raw.strip() else None
+	badge_met_raw = snapshot.get('badgeMet')
+	badge_met: bool | None = badge_met_raw if isinstance(badge_met_raw, bool) else None
+	if badge and badge_met is not True and '达到' in badge and '未达到' not in badge:
+		badge_met = True
+
+	metrics: list[ConnectMetric] = []
+	source = 'unknown'
+
+	rings = snapshot.get('rings')
+	if isinstance(rings, list) and rings:
+		for ring in rings:
+			if not isinstance(ring, dict):
+				continue
+			label = str(ring.get('label') or '').strip()
+			current = str(ring.get('current') or '').strip()
+			target_val = str(ring.get('target') or '').strip()
+			target = target_val.lstrip('/').strip() if target_val else None
+			explicit_met = ring.get('met') if isinstance(ring.get('met'), bool) else None
+			if not label or not current:
+				continue
+			metrics.append(
+				ConnectMetric(
+					label=label,
+					current=current,
+					target=target or None,
+					met=_compute_met(current, target, explicit_met),
+				)
+			)
+		if metrics:
+			source = 'tl3-ring'
+
+	if not metrics:
+		table_rows = snapshot.get('tableRows')
+		if isinstance(table_rows, list):
+			for row in table_rows:
+				if not isinstance(row, list) or len(row) < 3:
+					continue
+				label = str(row[0] or '').strip()
+				current = str(row[1] or '').strip() or '0'
+				target = str(row[2] or '').strip() or None
+				if not label:
+					continue
+				metrics.append(
+					ConnectMetric(
+						label=label,
+						current=current,
+						target=target,
+						met=_compute_met(current, target, None),
+					)
+				)
+			if metrics:
+				source = 'table'
+
+	progress = ConnectProgress(
+		user=user_str,
+		trust_level=trust_level,
+		badge=badge,
+		badge_met=badge_met,
+		metrics=metrics,
+		source=source,
+	)
+	return progress if progress.has_data() else None
+
+
+class _ConnectHTMLParser(HTMLParser):
+	"""零第三方依赖的 Connect 页面 HTML 解析器（支持 .tl3-ring 与 table 回退）。"""
+
+	def __init__(self) -> None:
+		super().__init__()
+		self.rings: list[dict[str, Any]] = []
+		self.table_rows: list[list[str]] = []
+		self.user: str | None = None
+		self.trust_text: str | None = None
+		self.badge: str | None = None
+		self.badge_met: bool | None = None
+
+		self._stack: list[tuple[str, set[str]]] = []
+		self._current_ring: dict[str, Any] | None = None
+		self._ring_field: str | None = None
+		self._in_td = False
+		self._current_row: list[str] | None = None
+		self._cell_buf: list[str] = []
+		self._capture_target: str | None = None
+		self._capture_buf: list[str] = []
+		self._user_menu_div_index = 0
+
+	def _inside_class(self, class_name: str) -> bool:
+		return any(class_name in classes for _, classes in self._stack)
+
+	def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+		attr_map = dict(attrs)
+		classes = set((attr_map.get('class') or '').split())
+
+		if 'tl3-ring' in classes:
+			self._current_ring = {'label': '', 'current': '', 'target': '', 'met': None}
+		elif self._current_ring is not None:
+			if 'tl3-ring-circle' in classes:
+				self._current_ring['met'] = 'met' in classes
+			elif 'tl3-ring-label' in classes:
+				self._ring_field = 'label'
+			elif 'tl3-ring-current' in classes:
+				self._ring_field = 'current'
+			elif 'tl3-ring-target' in classes:
+				self._ring_field = 'target'
+
+		if self._inside_class('user-menu-info'):
+			if tag == 'div' and self._stack and 'user-menu-info' in self._stack[-1][1]:
+				self._user_menu_div_index += 1
+				if self._user_menu_div_index == 2 and self.trust_text is None:
+					self._capture_target = 'trust'
+					self._capture_buf = []
+			if 'text-primary' in classes and self.user is None:
+				self._capture_target = 'user'
+				self._capture_buf = []
+
+		if 'badge' in classes and self._inside_class('card-header') and self.badge is None:
+			self._capture_target = 'badge'
+			self._capture_buf = []
+			self.badge_met = 'badge-success' in classes or 'met' in classes
+
+		if tag == 'tr':
+			self._current_row = []
+		elif tag == 'td' and self._current_row is not None:
+			self._in_td = True
+			self._cell_buf = []
+
+		self._stack.append((tag, classes))
+
+	def handle_data(self, data: str) -> None:
+		if self._current_ring is not None and self._ring_field is not None:
+			self._current_ring[self._ring_field] += data
+		if self._capture_target is not None:
+			self._capture_buf.append(data)
+		if self._in_td:
+			self._cell_buf.append(data)
+
+	def handle_endtag(self, tag: str) -> None:
+		popped_classes: set[str] = set()
+		if self._stack:
+			_, popped_classes = self._stack.pop()
+
+		if self._current_ring is not None:
+			if (
+				('tl3-ring-label' in popped_classes and self._ring_field == 'label')
+				or ('tl3-ring-current' in popped_classes and self._ring_field == 'current')
+				or ('tl3-ring-target' in popped_classes and self._ring_field == 'target')
+			):
+				self._ring_field = None
+			if 'tl3-ring' in popped_classes:
+				self.rings.append(
+					{
+						'label': self._current_ring['label'].strip(),
+						'current': self._current_ring['current'].strip(),
+						'target': self._current_ring['target'].strip(),
+						'met': self._current_ring['met'],
+					}
+				)
+				self._current_ring = None
+				self._ring_field = None
+
+		if self._capture_target == 'user' and 'text-primary' in popped_classes:
+			self.user = ''.join(self._capture_buf).strip() or None
+			self._capture_target = None
+		elif self._capture_target == 'trust' and tag == 'div':
+			self.trust_text = ''.join(self._capture_buf).strip() or None
+			self._capture_target = None
+		elif self._capture_target == 'badge' and 'badge' in popped_classes:
+			self.badge = ''.join(self._capture_buf).strip() or None
+			self._capture_target = None
+
+		if tag == 'td' and self._in_td and self._current_row is not None:
+			self._current_row.append(''.join(self._cell_buf).strip())
+			self._in_td = False
+			self._cell_buf = []
+		elif tag == 'tr' and self._current_row is not None:
+			if len(self._current_row) >= 3:
+				self.table_rows.append(self._current_row[:3])
+			self._current_row = None
+
+
+def parse_connect_html(html: str) -> ConnectProgress | None:
+	"""解析 connect.linux.do HTML 文本。"""
+	if not html or not html.strip():
+		return None
+	parser = _ConnectHTMLParser()
+	parser.feed(html)
+	return parse_connect_snapshot(
+		{
+			'rings': parser.rings,
+			'user': parser.user,
+			'trustText': parser.trust_text,
+			'badge': parser.badge,
+			'badgeMet': parser.badge_met,
+			'tableRows': parser.table_rows,
+		}
+	)
+
+
+async def wait_for_linuxdo_ready(page: Page, timeout_ms: int = 30_000) -> bool:
+	"""等待 Linux.do 页面或 Cloudflare 盾放行。"""
+	try:
+		await page.wait_for_load_state('domcontentloaded', timeout=min(timeout_ms, 30_000))
+	except Exception:  # nosec B110
+		pass
+
+	try:
+		await page.wait_for_function(_LINUXDO_READY_JS, timeout=min(timeout_ms, 30_000))
+		return True
+	except Exception:
+		await asyncio.sleep(2)
+		try:
+			title = await page.title()
+			return not bool(CF_CHALLENGE_RE.search(title or ''))
+		except Exception:
+			return False
+
+
+async def check_linuxdo_logged_in(page: Page) -> tuple[bool, str | None]:
+	"""通过 Discourse /session/current.json 与 DOM 双重校验登录状态。"""
+	try:
+		info = await page.evaluate(_CHECK_LOGIN_JS)
+	except Exception as exc:
+		debug_print(f'[WARN] Linux.do 登录状态检查异常: {exc}')
+		return False, None
+
+	if isinstance(info, dict) and info.get('loggedIn'):
+		username = info.get('username')
+		return True, str(username).strip() if username else None
+	return False, None
+
+
+async def _add_linuxdo_cookies(context: BrowserContext, cookies_dict: dict[str, str]) -> int:
+	cookie_items = [
+		{
+			'name': name,
+			'value': value,
+			'domain': LINUXDO_DOMAIN,
+			'path': '/',
+			'secure': True,
+		}
+		for name, value in cookies_dict.items()
+		if name and value
+	]
+	if not cookie_items:
+		return 0
+	await context.add_cookies(cookie_items)  # type: ignore[arg-type]
+	return len(cookie_items)
+
+
+async def _login_with_form(page: Page, account: LinuxDoAccount, timeout_ms: int) -> tuple[bool, str | None, str | None]:
+	"""通过浏览器页面表单登录 Linux.do。"""
+	assert account.username is not None and account.password is not None
+	print(f'[PROCESSING] {account.name}: 尝试使用账号密码通过浏览器登录 Linux.do...')
+	await page.goto(LINUXDO_LOGIN_URL, wait_until='domcontentloaded', timeout=timeout_ms)
+	ready = await wait_for_linuxdo_ready(page, timeout_ms)
+	if not ready:
+		await save_login_screenshot(page, 'linuxdo', account.name, 'login-cf-blocked')
+		return False, None, '登录页面被 Cloudflare 拦截或加载超时'
+
+	# 如果跳转登录页后发现已有会话，直接返回
+	already_logged_in, current_user = await check_linuxdo_logged_in(page)
+	if already_logged_in:
+		return True, current_user, None
+
+	username_selector = '#login-account-name, input[name="login"]'
+	password_selector = '#login-account-password, input[name="password"], input[type="password"]'  # nosec B105
+	submit_selector = '#login-button, button[type="submit"].btn-primary'
+
+	try:
+		user_input = page.locator(username_selector).first
+		await user_input.wait_for(state='visible', timeout=min(timeout_ms, 20_000))
+		pass_input = page.locator(password_selector).first
+		await pass_input.wait_for(state='visible', timeout=min(timeout_ms, 10_000))
+		submit_btn = page.locator(submit_selector).first
+		await submit_btn.wait_for(state='visible', timeout=min(timeout_ms, 10_000))
+	except Exception as exc:
+		await save_login_screenshot(page, 'linuxdo', account.name, 'login-form-missing')
+		return False, None, f'未找到登录表单: {exc}'
+
+	await user_input.fill(account.username)
+	await asyncio.sleep(random.uniform(0.3, 0.8))  # nosec B311
+	await pass_input.fill(account.password)
+	await asyncio.sleep(random.uniform(0.3, 0.8))  # nosec B311
+	await submit_btn.click()
+
+	deadline = time.monotonic() + min(timeout_ms / 1000.0, 25.0)
+	while time.monotonic() < deadline:
+		await asyncio.sleep(1.0)
+		logged_in, logged_user = await check_linuxdo_logged_in(page)
+		if logged_in:
+			return True, logged_user, None
+		try:
+			alert = page.locator('#modal-alert, .alert-error').first
+			if await alert.is_visible():
+				alert_text = (await alert.inner_text()).strip()
+				if alert_text:
+					await save_login_screenshot(page, 'linuxdo', account.name, 'login-rejected')
+					return False, None, f'账号密码登录被拒绝: {alert_text}'
+		except Exception:  # nosec B110
+			pass
+
+	await save_login_screenshot(page, 'linuxdo', account.name, 'login-timeout')
+	return False, None, '提交登录表单后未能验证会话（可能触发验证码或 2FA）'
+
+
+async def ensure_linuxdo_login(
+	context: BrowserContext,
+	page: Page,
+	account: LinuxDoAccount,
+	timeout_ms: int,
+) -> tuple[bool, str | None, str | None, str | None]:
+	"""执行多策略登录：Profile 复用 -> Cookie 注入 -> 账号密码表单。
+
+	返回: (success, auth_method, logged_in_user, error_message)
+	"""
+	# 1. 若启用持久化 Profile，先检查现有会话是否有效
+	if account.persist_profile:
+		print(f'[PROCESSING] {account.name}: 检查持久化浏览器会话...')
+		await page.goto(LINUXDO_HOME_URL, wait_until='domcontentloaded', timeout=timeout_ms)
+		await wait_for_linuxdo_ready(page, timeout_ms)
+		logged_in, logged_user = await check_linuxdo_logged_in(page)
+		if logged_in:
+			if (
+				account.username
+				and '@' not in account.username
+				and logged_user
+				and logged_user.casefold() != account.username.casefold()
+			):
+				print(f'[WARN] {account.name}: Profile 登录用户与配置不一致，清理后重新登录')
+				await context.clear_cookies()
+			else:
+				print(f'[SUCCESS] {account.name}: 复用已有浏览器会话登录成功')
+				return True, 'browser profile', logged_user, None
+
+	# 2. Cookie 注入登录（推荐，优先级最高）
+	cookie_error: str | None = None
+	if account.has_cookies():
+		cookies_dict = account.parsed_cookies()
+		print(f'[PROCESSING] {account.name}: 注入 {len(cookies_dict)} 个 Cookie 并验证登录态...')
+		await _add_linuxdo_cookies(context, cookies_dict)
+		await page.goto(LINUXDO_HOME_URL, wait_until='domcontentloaded', timeout=timeout_ms)
+		ready = await wait_for_linuxdo_ready(page, timeout_ms)
+		if ready:
+			logged_in, logged_user = await check_linuxdo_logged_in(page)
+			if logged_in:
+				print(f'[SUCCESS] {account.name}: Cookie 登录验证成功')
+				return True, 'cookies', logged_user, None
+			cookie_error = 'Cookie 已过期或无效（未通过会话验证）'
+		else:
+			cookie_error = '访问首页时被 Cloudflare 拦截或超时'
+		print(f'[WARN] {account.name}: {cookie_error}')
+		await save_login_screenshot(page, 'linuxdo', account.name, 'cookie-login-failed')
+
+	# 3. 账号密码浏览器表单登录
+	if account.has_credentials():
+		ok, logged_user, form_error = await _login_with_form(page, account, timeout_ms)
+		if ok:
+			print(f'[SUCCESS] {account.name}: 账号密码登录验证成功')
+			return True, 'credentials', logged_user, None
+		return False, None, None, form_error or cookie_error or '账号密码登录失败'
+
+	return False, None, None, cookie_error or '未提供可用的登录凭据'
+
+
+async def _try_like_topic(page: Page, account_name: str) -> bool:
+	"""可选点赞：仅在明确未点赞状态下点击，避免误取消点赞。"""
+	try:
+		clicked = await page.evaluate(
+			"""() => {
+				const buttons = document.querySelectorAll('.discourse-reactions-reaction-button, button.toggle-like');
+				for (const btn of buttons) {
+					if (
+						btn.classList.contains('has-like') ||
+						btn.classList.contains('my-likes') ||
+						btn.getAttribute('aria-pressed') === 'true'
+					) {
+						continue;
+					}
+					const title = (btn.getAttribute('title') || btn.getAttribute('aria-label') || '').toLowerCase();
+					if (title.includes('撤销') || title.includes('undo') || title.includes('remove')) {
+						continue;
+					}
+					btn.click();
+					return true;
+				}
+				return false;
+			}"""
+		)
+		if clicked:
+			print(f'[INFO] {account_name}: 已为当前话题点赞')
+			await asyncio.sleep(random.uniform(1.0, 2.0))  # nosec B311
+			return True
+	except Exception as exc:
+		debug_print(f'[WARN] {account_name}: 点赞操作跳过: {exc}')
+	return False
+
+
+async def read_single_topic(
+	page: Page,
+	topic_url: str,
+	settings: LinuxDoBrowseSettings,
+	deadline: float,
+	*,
+	account_name: str,
+	timeout_ms: int = 30_000,
+) -> tuple[bool, int, bool]:
+	"""按 AutoReader 3.6 拟人节奏阅读单个话题。
+
+	返回: (opened_ok, posts_seen, liked)
+	"""
+	try:
+		await page.goto(topic_url, wait_until='domcontentloaded', timeout=timeout_ms)
+		ready = await wait_for_linuxdo_ready(page, timeout_ms)
+		if not ready:
+			return False, 0, False
+	except Exception as exc:
+		print(f'[WARN] {account_name}: 打开话题失败 ({topic_url}): {exc}')
+		return False, 0, False
+
+	await asyncio.sleep(random.uniform(0.8, 1.8))  # nosec B311
+	liked = False
+	if settings.like_probability > 0 and random.random() < settings.like_probability:  # nosec B311
+		liked = await _try_like_topic(page, account_name)
+
+	max_posts_seen = 0
+	for _ in range(settings.max_scrolls_per_topic):
+		if time.monotonic() >= deadline:
+			break
+
+		metrics = await page.evaluate(_TOPIC_METRICS_JS)
+		posts_now = int(metrics.get('posts', 0)) if isinstance(metrics, dict) else 0
+		scroll_height = int(metrics.get('scrollHeight', 0)) if isinstance(metrics, dict) else 0
+		at_bottom = bool(metrics.get('atBottom', False)) if isinstance(metrics, dict) else False
+		max_posts_seen = max(max_posts_seen, posts_now)
+
+		if at_bottom:
+			remaining = deadline - time.monotonic()
+			if remaining <= 0:
+				break
+			wait_s = min(settings.next_bottom_wait_seconds(), remaining)
+			await asyncio.sleep(wait_s)
+
+			after_metrics = await page.evaluate(_TOPIC_METRICS_JS)
+			after_posts = int(after_metrics.get('posts', 0)) if isinstance(after_metrics, dict) else 0
+			after_height = int(after_metrics.get('scrollHeight', 0)) if isinstance(after_metrics, dict) else 0
+			max_posts_seen = max(max_posts_seen, after_posts)
+
+			grew = after_height > scroll_height + 40 or after_posts > posts_now
+			if not grew:
+				break
+			continue
+
+		step = settings.next_scroll_step()
+		await page.evaluate('(s) => window.scrollBy({ top: s, behavior: "smooth" })', step)
+
+		remaining = deadline - time.monotonic()
+		if remaining <= 0:
+			break
+		delay_s = min(settings.next_scroll_delay_seconds(), remaining)
+		await asyncio.sleep(delay_s)
+
+	return True, max_posts_seen, liked
+
+
+async def _collect_unread_topics(
+	page: Page,
+	visited: set[str],
+	limit: int,
+	timeout_ms: int,
+) -> list[dict[str, str]]:
+	"""从 /latest -> /new -> /top 收集未读话题（自动跳过已读，支持翻页）。"""
+	candidates: list[dict[str, str]] = []
+	seen_ids: set[str] = set()
+
+	for path in TOPIC_LIST_PATHS:
+		if len(candidates) >= limit:
+			break
+		next_url: str | None = urljoin(LINUXDO_HOME_URL, path)
+		visited_list_pages = 0
+
+		while next_url and len(candidates) < limit and visited_list_pages < 2:
+			visited_list_pages += 1
+			try:
+				await page.goto(next_url, wait_until='domcontentloaded', timeout=timeout_ms)
+				if not await wait_for_linuxdo_ready(page, timeout_ms):
+					break
+				await asyncio.sleep(random.uniform(0.8, 1.5))  # nosec B311
+				extracted = await page.evaluate(_EXTRACT_TOPICS_JS)
+			except Exception as exc:
+				debug_print(f'[WARN] 读取话题列表失败 ({next_url}): {exc}')
+				break
+
+			raw_topics = extracted.get('topics', []) if isinstance(extracted, dict) else []
+			for item in raw_topics:
+				if not isinstance(item, dict):
+					continue
+				url = str(item.get('url') or '').strip()
+				if not url:
+					continue
+				tid = extract_topic_id(url)
+				if not tid or tid in visited or tid in seen_ids:
+					continue
+				seen_ids.add(tid)
+				candidates.append({'id': tid, 'url': url, 'title': str(item.get('title') or '').strip()})
+
+			raw_next = extracted.get('nextUrl') if isinstance(extracted, dict) else None
+			if isinstance(raw_next, str) and raw_next and urlsplit(raw_next).netloc.endswith('linux.do'):
+				next_url = raw_next
+			else:
+				next_url = None
+
+	return candidates
+
+
+async def browse_linuxdo_topics(
+	page: Page,
+	visited_list: list[str],
+	settings: LinuxDoBrowseSettings,
+	*,
+	account_name: str,
+	timeout_ms: int = 30_000,
+) -> tuple[BrowseStats, list[str]]:
+	"""执行拟人化帖子阅读任务，返回阅读统计与更新后的已读 ID 列表。"""
+	if not settings.browse_enabled or settings.max_topics <= 0:
+		return BrowseStats(stopped_reason='browse disabled'), visited_list
+
+	started_at = time.monotonic()
+	deadline = started_at + settings.max_duration_minutes * 60.0
+	visited = list(visited_list)
+	visited_set = set(visited)
+
+	candidates = await _collect_unread_topics(page, visited_set, settings.max_topics * 2, timeout_ms)
+	if not candidates:
+		print(f'[WARN] {account_name}: 未找到未读话题，跳过浏览')
+		return BrowseStats(elapsed_seconds=time.monotonic() - started_at, stopped_reason='no unread topics'), visited
+
+	sample_count = min(settings.max_topics, len(candidates))
+	selected = random.sample(candidates, sample_count)  # nosec B311
+	print(f'[INFO] {account_name}: 发现 {len(candidates)} 个未读话题，本次计划阅读 {sample_count} 篇')
+
+	stats = BrowseStats()
+	for idx, topic in enumerate(selected, start=1):
+		if time.monotonic() >= deadline:
+			stats.stopped_reason = 'duration budget reached'
+			print(f'[INFO] {account_name}: 已达到本次阅读时长预算 ({settings.max_duration_minutes} 分钟)，结束阅读')
+			break
+
+		title_preview = (topic['title'] or topic['id'])[:40]
+		print(f'[PROCESSING] {account_name}: 阅读话题 ({idx}/{sample_count}) #{topic["id"]} {title_preview}')
+		opened, posts_seen, liked = await read_single_topic(
+			page,
+			topic['url'],
+			settings,
+			deadline,
+			account_name=account_name,
+			timeout_ms=timeout_ms,
+		)
+		if opened:
+			stats.topics_read += 1
+			stats.posts_seen += posts_seen
+			if liked:
+				stats.likes_given += 1
+			visited = record_visited_topic(visited, topic['id'])
+
+		if idx < sample_count and time.monotonic() < deadline:
+			gap = min(random.uniform(1.0, 2.5), max(0.0, deadline - time.monotonic()))  # nosec B311
+			if gap > 0:
+				await asyncio.sleep(gap)
+
+	if not stats.stopped_reason:
+		stats.stopped_reason = 'completed'
+	stats.elapsed_seconds = time.monotonic() - started_at
+	print(
+		f'[SUCCESS] {account_name}: 阅读完成 ({stats.topics_read} 篇话题, '
+		f'已加载 {stats.posts_seen} 楼, 耗时 {stats.elapsed_seconds:.1f}s)'
+	)
+	return stats, visited
+
+
+async def fetch_connect_progress(
+	page: Page,
+	*,
+	account_name: str,
+	timeout_ms: int = 25_000,
+) -> ConnectProgress | None:
+	"""使用已登录浏览器访问 connect.linux.do 并解析信任级别进度。"""
+	print(f'[PROCESSING] {account_name}: 获取 connect.linux.do 浏览进度...')
+	try:
+		await page.goto(LINUXDO_CONNECT_URL, wait_until='domcontentloaded', timeout=timeout_ms)
+	except Exception as exc:
+		print(f'[WARN] {account_name}: 访问 connect.linux.do 失败: {exc}')
+		return None
+
+	deadline = time.monotonic() + min(timeout_ms / 1000.0, 25.0)
+	while time.monotonic() < deadline:
+		try:
+			snapshot = await page.evaluate(_CONNECT_SNAPSHOT_JS)
+			progress = parse_connect_snapshot(snapshot)
+			if progress is not None:
+				print(f'[INFO] {account_name}: Connect 进度解析成功 (模式: {progress.source})')
+				return progress
+		except Exception:  # nosec B110
+			pass
+		await asyncio.sleep(1.0)
+
+	try:
+		html = await page.content()
+		progress = parse_connect_html(html)
+		if progress is not None:
+			return progress
+	except Exception:  # nosec B110
+		pass
+
+	await save_login_screenshot(page, 'linuxdo', account_name, 'connect-unavailable')
+	print(f'[WARN] {account_name}: 未能解析到 connect.linux.do 进度（新号可能暂无数据或被 CF 拦截）')
+	return None
+
+
+def format_connect_progress(progress: ConnectProgress) -> list[str]:
+	"""将 ConnectProgress 格式化为可读文本行。"""
+	lines: list[str] = []
+	header_parts: list[str] = []
+	if progress.user:
+		header_parts.append(progress.user)
+	if progress.trust_level:
+		header_parts.append(f'信任级别 {progress.trust_level}')
+	if progress.badge:
+		header_parts.append(progress.badge)
+	if header_parts:
+		lines.append('  Connect: ' + ' · '.join(header_parts))
+
+	for metric in progress.metrics:
+		suffix = ''
+		if metric.met is True:
+			suffix = ' ✅'
+		elif metric.target:
+			cur_num = _parse_number(metric.current)
+			tgt_num = _parse_number(metric.target)
+			if cur_num is not None and tgt_num and tgt_num > 0:
+				pct = min(100, round((cur_num / tgt_num) * 100))
+				suffix = f' ({pct}%)'
+
+		target_part = f' / {metric.target}' if metric.target else ''
+		lines.append(f'    - {metric.label}: {metric.current}{target_part}{suffix}')
+	return lines
+
+
+def format_linuxdo_result(result: LinuxDoRunResult) -> str:
+	"""格式化单个 Linux.do 账号的通知内容。"""
+	status_tag = '[SUCCESS]' if result.success else '[FAIL]'
+	lines = [f'{status_tag} {result.account_name}']
+
+	if result.logged_in_user:
+		lines.append(f'  用户: {result.logged_in_user}')
+	if result.auth_method:
+		lines.append(f'  登录方式: {result.auth_method}')
+
+	if not result.success:
+		lines.append(f'  错误: {result.error or "未知错误"}')
+		return '\n'.join(lines)
+
+	if result.browse_stats is not None:
+		if result.browse_stats.stopped_reason == 'browse disabled':
+			lines.append('  浏览任务: 已关闭')
+		else:
+			browse_line = (
+				f'  浏览任务: 阅读 {result.browse_stats.topics_read} 篇话题 / '
+				f'{result.browse_stats.posts_seen} 楼 ({result.browse_stats.elapsed_seconds:.0f}s)'
+			)
+			if result.browse_stats.likes_given > 0:
+				browse_line += f' / 点赞 {result.browse_stats.likes_given}'
+			lines.append(browse_line)
+
+	if result.connect_progress and result.connect_progress.has_data():
+		lines.extend(format_connect_progress(result.connect_progress))
+
+	return '\n'.join(lines)
+
+
+async def run_linuxdo_account(
+	account: LinuxDoAccount,
+	settings: LinuxDoBrowseSettings,
+	visited_list: list[str],
+) -> tuple[LinuxDoRunResult, list[str]]:
+	"""执行单个 Linux.do 账号的登录、拟人阅读和 Connect 进度采集。"""
+	print(f'\n[PROCESSING] 开始处理 Linux.do 账号: {account.name}')
+	browser_settings = load_browser_login_settings(
+		account.name,
+		'linuxdo',
+		persist_profile=account.persist_profile,
+	)
+	timeout_ms = browser_settings.wait_timeout_ms
+
+	debug_print(
+		f'[INFO] {account.name}: profile={browser_settings.profile_dir}, '
+		f'persist={browser_settings.persist_profile}, headless={browser_settings.headless}, '
+		f'humanize={browser_settings.humanize}, use_proxy={account.use_proxy}'
+	)
+
+	try:
+		context = await launch_login_context(browser_settings, use_proxy=account.use_proxy)
+	except Exception as exc:
+		msg = f'浏览器启动失败: {exc}'
+		print(f'[FAILED] {account.name}: {msg}')
+		return LinuxDoRunResult(account_name=account.name, success=False, error=msg), visited_list
+
+	page: Page | None = None
+	updated_visited = list(visited_list)
+	try:
+		page = await context.new_page()
+		await prepare_browser_page(page)
+
+		logged_in, auth_method, logged_user, login_error = await ensure_linuxdo_login(
+			context,
+			page,
+			account,
+			timeout_ms,
+		)
+		if not logged_in:
+			print(f'[FAILED] {account.name}: 登录失败 - {login_error}')
+			return (
+				LinuxDoRunResult(
+					account_name=account.name,
+					success=False,
+					error=login_error or '登录验证失败',
+				),
+				updated_visited,
+			)
+
+		browse_stats, updated_visited = await browse_linuxdo_topics(
+			page,
+			updated_visited,
+			settings,
+			account_name=account.name,
+			timeout_ms=timeout_ms,
+		)
+
+		connect_progress = await fetch_connect_progress(
+			page,
+			account_name=account.name,
+			timeout_ms=timeout_ms,
+		)
+
+		return (
+			LinuxDoRunResult(
+				account_name=account.name,
+				success=True,
+				auth_method=auth_method,
+				logged_in_user=logged_user,
+				browse_stats=browse_stats,
+				connect_progress=connect_progress,
+			),
+			updated_visited,
+		)
+	except Exception as exc:
+		print(f'[FAILED] {account.name}: 执行异常: {exc}')
+		if page is not None:
+			await save_login_screenshot(page, 'linuxdo', account.name, 'unexpected-error')
+		return (
+			LinuxDoRunResult(
+				account_name=account.name,
+				success=False,
+				error=str(exc)[:120],
+			),
+			updated_visited,
+		)
+	finally:
+		try:
+			await context.close()
+		except Exception:  # nosec B110
+			pass

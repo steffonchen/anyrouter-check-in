@@ -368,6 +368,49 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 
 如果使用订阅脚本，默认会用 `https://www.google.com/generate_204` 测试代理连通性；也可以通过 `PROXY_TEST_URL` 覆盖。
 
+## Linux.do 自动签到与阅读（可选）
+
+仓库内置独立的 **Linux.do 自动签到与阅读** 入口（`linuxdo_checkin.py`）与定时工作流（`.github/workflows/linuxdo-checkin.yml`，默认每天北京时间 09:00 与 21:00 各执行一次），复用了本项目的 `CloakBrowser` + `Xvfb`、代理脚本与全部 9 种通知渠道：
+
+- **多策略登录**：优先复用持久化浏览器 Profile，其次注入 Cookie（推荐），失效后自动回退浏览器表单账号密码登录；登录失败会立即告警，不会产生虚假成功。
+- **拟人化阅读与去重**：融合随机滚动步长（300~600px）、随机间隔（1.2~2.6s）、概率长停顿（15% 概率停顿 2~6s）、触底懒加载检测，以及已读话题持久化去重（`linuxdo_visited.json`，通过 Actions Cache 跨次保存）。
+- **Connect 进度推送**：通过已登录浏览器访问 `https://connect.linux.do/`，自动解析新版 `.tl3-ring`（并兼容旧版 `table`）的访问天数、浏览话题、浏览帖子与信任级别，随通知一并发送。
+
+### 配置 GitHub Environment Secrets（`production` 环境）
+
+二选一（推荐优先使用 `LINUXDO_COOKIES` 或 `LINUXDO_ACCOUNTS` 中的 `cookies`，避免机房 IP 触发登录验证码）：
+
+1. **多账号 JSON 配置（推荐）**：
+   - `LINUXDO_ACCOUNTS`：
+     ```json
+     [
+       {
+         "name": "主号",
+         "cookies": "_t=xxx; _forum_session=yyy",
+         "username": "可选回退用户名",
+         "password": "可选回退密码",
+         "use_proxy": false
+       }
+     ]
+     ```
+2. **单账号环境变量（兼容旧版 `linuxdo-checkin`）**：
+   - `LINUXDO_COOKIES`：浏览器复制的 Cookie 字符串（优先使用）
+   - `LINUXDO_USERNAME` / `LINUXDO_PASSWORD`：账号密码登录（备选）
+
+可选调节参数：
+
+- `LINUXDO_USE_PROXY`：是否走项目代理（默认 `false`）
+- `LINUXDO_BROWSE_ENABLED`：是否启用自动阅读帖子（默认 `true`）
+- `LINUXDO_MAX_TOPICS`：单次最多阅读未读话题数（默认 `10`）
+- `LINUXDO_MAX_DURATION_MINUTES`：单次最大阅读时长预算，单位分钟（默认 `8`）
+- `LINUXDO_LIKE_PROBABILITY`：随机点赞概率 `0~1`（默认 `0` 关闭）
+
+本地运行：
+
+```bash
+uv run linuxdo_checkin.py
+```
+
 ## 开启通知
 
 脚本支持多种通知方式，可以通过配置以下环境变量开启，如果 `webhook` 有要求安全设置，例如钉钉，可以在新建机器人时选择自定义关键词，填写 `AnyRouter`。
