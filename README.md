@@ -400,7 +400,7 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 可选调节参数：
 
 - `LINUXDO_USE_PROXY`：是否走项目代理（默认 `false`）
-- `LINUXDO_BROWSE_ENABLED`：是否启用自动阅读帖子（默认 `true`）
+- `LINUXDO_BROWSE_ENABLED`：是否启用自动阅读帖子（默认 `false` 暂时关闭，设为 `true` 可重新开启）
 - `LINUXDO_MAX_TOPICS`：单次最多阅读未读话题数（默认 `10`）
 - `LINUXDO_MAX_DURATION_MINUTES`：单次最大阅读时长预算，单位分钟（默认 `8`）
 - `LINUXDO_LIKE_PROBABILITY`：随机点赞概率 `0~1`（默认 `0` 关闭）

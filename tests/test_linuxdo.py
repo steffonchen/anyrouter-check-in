@@ -124,14 +124,19 @@ def test_load_linuxdo_accounts_legacy_env_and_ignores_os_username(monkeypatch):
 
 def test_load_browse_settings_clamping_and_fallback(monkeypatch, tmp_path):
 	_clear_linuxdo_env(monkeypatch)
-	monkeypatch.setenv('BROWSE_ENABLED', 'false')
+	# 默认浏览与点赞均关闭
+	defaults = load_linuxdo_browse_settings()
+	assert defaults.browse_enabled is False
+	assert defaults.like_probability == 0.0
+
+	monkeypatch.setenv('BROWSE_ENABLED', 'true')
 	monkeypatch.setenv('LINUXDO_SCROLL_INTERVAL_MIN_MS', '3000')
 	monkeypatch.setenv('LINUXDO_SCROLL_INTERVAL_MAX_MS', '1500')
 	monkeypatch.setenv('LINUXDO_LIKE_PROBABILITY', '2.5')
 	monkeypatch.setenv('LINUXDO_VISITED_FILE', str(tmp_path / 'visited.json'))
 
 	settings = load_linuxdo_browse_settings()
-	assert settings.browse_enabled is False
+	assert settings.browse_enabled is True
 	assert settings.scroll_interval_min_ms == 1500
 	assert settings.scroll_interval_max_ms == 3000
 	assert settings.like_probability == 1.0
@@ -788,3 +793,195 @@ def test_parse_connect_snapshot_handles_partial_and_badge_text():
 	assert res.badge_met is True
 	assert res.metrics[0].met is True
 	assert isinstance(SimpleNamespace(ok=True), SimpleNamespace)
+
+
+@pytest.mark.asyncio
+async def test_add_linuxdo_cookies_clears_auth_cookies_and_uses_host_only():
+	class FakeContext:
+		def __init__(self):
+			self.cleared_names: list[str] = []
+			self.added: list[dict] = []
+
+		async def clear_cookies(self, *, name=None, domain=None, path=None):
+			if name:
+				self.cleared_names.append(name)
+
+		async def add_cookies(self, items):
+			self.added.extend(items)
+
+	ctx = FakeContext()
+	count = await linuxdo._add_linuxdo_cookies(
+		cast('BrowserContext', ctx),
+		{'_t': 'tok', '_forum_session': 'sess', 'cf_clearance': 'cfval'},
+	)
+	assert count == 3
+	assert set(ctx.cleared_names) == {'_t', '_forum_session', 'cf_clearance'}
+
+	by_name = {item['name']: item for item in ctx.added}
+	assert by_name['_t']['url'] == linuxdo.LINUXDO_HOME_URL
+	assert by_name['_t']['httpOnly'] is True
+	assert 'domain' not in by_name['_t']
+	assert by_name['_forum_session']['url'] == linuxdo.LINUXDO_HOME_URL
+	assert by_name['cf_clearance']['domain'] == linuxdo.LINUXDO_DOMAIN
+
+
+@pytest.mark.asyncio
+async def test_read_single_topic_fallback_timings_and_failure_logging(monkeypatch, capsys):
+	monkeypatch.setattr(linuxdo.asyncio, 'sleep', AsyncMock())
+
+	class FakePage:
+		def __init__(self, fallback_resp: dict):
+			self.fallback_resp = fallback_resp
+			self.fallback_payloads: list[dict] = []
+			self.listeners: dict[str, list] = {}
+
+		def on(self, event, cb):
+			self.listeners.setdefault(event, []).append(cb)
+
+		def remove_listener(self, event, cb):
+			if cb in self.listeners.get(event, []):
+				self.listeners[event].remove(cb)
+
+		async def goto(self, url, **kwargs):
+			return None
+
+		async def wait_for_load_state(self, *args, **kwargs):
+			return None
+
+		async def wait_for_function(self, *args, **kwargs):
+			return True
+
+		async def evaluate(self, script, *args):
+			if '.topic-post' in script:
+				return {
+					'posts': 3,
+					'scrollHeight': 900,
+					'atBottom': True,
+					'visiblePostNumbers': [1, 2, 3],
+					'topicId': 888,
+				}
+			if 'data-auto-route' in script:
+				return False
+			if '/topics/timings' in script and args:
+				self.fallback_payloads.append(args[0])
+				return self.fallback_resp
+			if 'hasFocus' in script:
+				return {'hasFocus': False, 'visibilityState': 'visible'}
+			return None
+
+	settings = LinuxDoBrowseSettings(browse_enabled=True, max_scrolls_per_topic=3)
+
+	# 1. 前端未自动上报时，真实 CSRF 补发返回 200 则记为 1 次成功
+	page_ok = FakePage({'ok': True, 'status': 200, 'error': None})
+	timings_ok: list[int] = []
+	opened, posts, _ = await read_single_topic(
+		cast('Page', page_ok),
+		'https://linux.do/t/topic/888',
+		settings,
+		deadline=linuxdo.time.monotonic() + 30.0,
+		account_name='测试号',
+		timings_counter=timings_ok,
+	)
+	assert opened is True
+	assert posts == 3
+	assert timings_ok == [1]
+	assert len(page_ok.fallback_payloads) == 1
+	assert page_ok.fallback_payloads[0]['topicId'] == 888
+	assert set(page_ok.fallback_payloads[0]['timings'].keys()) == {'1', '2', '3'}
+
+	# 2. 服务端返回 403 时，绝不伪造成功，且输出明确告警
+	page_fail = FakePage({'ok': False, 'status': 403, 'error': 'http_403'})
+	timings_fail: list[int] = []
+	opened2, posts2, _ = await read_single_topic(
+		cast('Page', page_fail),
+		'https://linux.do/t/topic/888',
+		settings,
+		deadline=linuxdo.time.monotonic() + 30.0,
+		account_name='测试号',
+		timings_counter=timings_fail,
+	)
+	assert opened2 is True
+	assert posts2 == 3
+	assert timings_fail == [0]
+	out = capsys.readouterr().out
+	assert '未成功上报 /topics/timings' in out
+	assert 'fallback_status=403' in out
+
+
+@pytest.mark.asyncio
+async def test_try_click_cf_turnstile_supports_challenge_frames():
+	class FakeMouse:
+		def __init__(self):
+			self.clicks: list[tuple[float, float]] = []
+
+		async def move(self, x, y):
+			return None
+
+		async def click(self, x, y):
+			self.clicks.append((x, y))
+
+	class FakeFrameEl:
+		async def bounding_box(self):
+			return {'x': 100.0, 'y': 200.0, 'width': 300.0, 'height': 65.0}
+
+	class FakeFrame:
+		url = 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/xxx'
+
+		async def frame_element(self):
+			return FakeFrameEl()
+
+	class FakePage:
+		def __init__(self):
+			self.mouse = FakeMouse()
+			self.frames = [FakeFrame()]
+
+	page = FakePage()
+	clicked = await linuxdo._try_click_cf_turnstile(cast('Page', page))
+	assert clicked is True
+	assert len(page.mouse.clicks) == 1
+	assert page.mouse.clicks[0] == (132.0, 232.5)
+
+
+@pytest.mark.asyncio
+async def test_connect_failure_reason_shown_in_notification(monkeypatch):
+	monkeypatch.setattr(linuxdo, 'save_login_screenshot', AsyncMock())
+
+	class FakeBlockedPage:
+		url = 'https://connect.linux.do/'
+
+		async def goto(self, url, **kwargs):
+			return None
+
+		async def evaluate(self, script, *args):
+			return {}
+
+		async def content(self):
+			return '<html><title>Just a moment...</title><body>Verify you are human</body></html>'
+
+		async def title(self):
+			return 'Just a moment...'
+
+	errors: list[str] = []
+	progress = await linuxdo.fetch_connect_progress(
+		cast('Page', FakeBlockedPage()),
+		account_name='主号',
+		timeout_ms=10,
+		error_out=errors,
+	)
+	assert progress is None
+	assert len(errors) == 1
+	assert 'Cloudflare' in errors[0]
+
+	formatted = format_linuxdo_result(
+		LinuxDoRunResult(
+			account_name='主号',
+			success=True,
+			auth_method='cookies',
+			logged_in_user='alice',
+			browse_stats=BrowseStats(stopped_reason='browse disabled'),
+			connect_progress=None,
+			connect_error=errors[0],
+		)
+	)
+	assert '浏览任务: 已关闭' in formatted
+	assert 'Connect: 获取失败（被 Cloudflare 人机验证拦截' in formatted

@@ -54,7 +54,7 @@ jobs:
       id: cloakbrowser-cache
       with:
         path: ~/.cloakbrowser
-        key: ${{ runner.os }}-cloakbrowser-v1
+        key: ${{ runner.os }}-cloakbrowser-${{ hashFiles('uv.lock') }}
         restore-keys: |
           ${{ runner.os }}-cloakbrowser-
 

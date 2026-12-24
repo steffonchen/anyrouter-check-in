@@ -8,6 +8,7 @@ import os
 import random
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -30,6 +31,8 @@ LINUXDO_HOME_URL = 'https://linux.do/'
 LINUXDO_LOGIN_URL = 'https://linux.do/login'
 LINUXDO_CONNECT_URL = 'https://connect.linux.do/'
 LINUXDO_DOMAIN = '.linux.do'
+LINUXDO_AUTH_COOKIE_NAMES = frozenset({'_t', '_forum_session'})
+LINUXDO_SHARED_COOKIE_NAMES = frozenset({'cf_clearance', '__cf_bm'})
 
 DEFAULT_VISITED_FILE = 'linuxdo_visited.json'
 MAX_VISITED_TOPICS = 1500
@@ -54,14 +57,39 @@ _LINUXDO_READY_JS = """() => {
 	);
 }"""
 
-_CHECK_LOGIN_JS = """async () => {
+_CHECK_LOGIN_JS = r"""async () => {
+	let apiStatus = null;
 	try {
-		const resp = await fetch('/session/current.json', { credentials: 'same-origin' });
+		const resp = await fetch('/session/current.json', {
+			credentials: 'same-origin',
+			headers: {
+				Accept: 'application/json',
+				'X-Requested-With': 'XMLHttpRequest',
+			},
+		});
+		apiStatus = resp.status;
 		if (resp.ok) {
 			const data = await resp.json();
 			const user = data && data.current_user;
 			if (user && user.username) {
-				return { loggedIn: true, username: String(user.username) };
+				return { loggedIn: true, username: String(user.username), source: 'session_api', apiStatus };
+			}
+		}
+	} catch (e) {}
+
+	try {
+		const preloadedEl = document.querySelector('#data-preloaded');
+		const raw = preloadedEl?.getAttribute('data-preloaded') || preloadedEl?.dataset?.preloaded;
+		if (raw) {
+			const preloaded = JSON.parse(raw);
+			if (preloaded && preloaded.currentUser) {
+				const user =
+					typeof preloaded.currentUser === 'string'
+						? JSON.parse(preloaded.currentUser)
+						: preloaded.currentUser;
+				if (user && user.username) {
+					return { loggedIn: true, username: String(user.username), source: 'preloaded', apiStatus };
+				}
 			}
 		}
 	} catch (e) {}
@@ -69,10 +97,21 @@ _CHECK_LOGIN_JS = """async () => {
 	const currentUserEl = document.querySelector('#current-user, .header-dropdown-toggle.current-user');
 	if (currentUserEl) {
 		const img = currentUserEl.querySelector('img[alt], img[title]');
-		const name = img ? (img.getAttribute('alt') || img.getAttribute('title') || '').trim() : '';
-		return { loggedIn: true, username: name || null };
+		const btn = currentUserEl.querySelector('button[title], button[aria-label], a[title], a[aria-label]');
+		const profileLink = currentUserEl.querySelector('a[href*="/u/"]');
+		let name = (
+			(img && (img.getAttribute('alt') || img.getAttribute('title'))) ||
+			(btn && (btn.getAttribute('title') || btn.getAttribute('aria-label'))) ||
+			''
+		).trim();
+		if (!name && profileLink) {
+			const href = profileLink.getAttribute('href') || '';
+			const match = href.match(/\/u\/([^/?#]+)/);
+			if (match) name = match[1];
+		}
+		return { loggedIn: true, username: name || null, source: 'dom', apiStatus };
 	}
-	return { loggedIn: false, username: null };
+	return { loggedIn: false, username: null, source: 'none', apiStatus };
 }"""
 
 _EXTRACT_TOPICS_JS = """() => {
@@ -97,10 +136,35 @@ _EXTRACT_TOPICS_JS = """() => {
 }"""
 
 _TOPIC_METRICS_JS = """() => {
-	const posts = [...document.querySelectorAll('.topic-post')].filter((el) => el.querySelector('.cooked')).length;
+	const postEls = [...document.querySelectorAll('.topic-post')].filter((el) => el.querySelector('.cooked'));
+	const vh = window.innerHeight || 900;
+	const visiblePostNumbers = [];
+	for (const el of postEls) {
+		const rect = el.getBoundingClientRect();
+		if (rect.bottom > 0 && rect.top < vh) {
+			const article = el.querySelector('article[data-post-id]') || el;
+			const rawNum =
+				el.getAttribute('data-post-number') ||
+				article.getAttribute('data-post-number') ||
+				el.id?.replace(/^post_/, '') ||
+				article.id?.replace(/^post_/, '');
+			const num = parseInt(rawNum || '', 10);
+			if (Number.isFinite(num) && num > 0 && !visiblePostNumbers.includes(num)) {
+				visiblePostNumbers.push(num);
+			}
+		}
+	}
+	const topicEl = document.querySelector('#topic[data-topic-id], [data-topic-id]');
+	const topicId = topicEl ? parseInt(topicEl.getAttribute('data-topic-id') || '', 10) : null;
 	const scrollHeight = document.documentElement.scrollHeight || document.body.scrollHeight || 0;
 	const atBottom = window.scrollY + window.innerHeight >= scrollHeight - 150;
-	return { posts, scrollHeight, atBottom };
+	return {
+		posts: postEls.length,
+		scrollHeight,
+		atBottom,
+		visiblePostNumbers,
+		topicId: Number.isFinite(topicId) ? topicId : null,
+	};
 }"""
 
 _CONNECT_SNAPSHOT_JS = """() => {
@@ -377,7 +441,7 @@ class LinuxDoAccount:
 class LinuxDoBrowseSettings:
 	"""Linux.do 拟人阅读参数（整合 AutoReader 3.6 随机节奏策略）。"""
 
-	browse_enabled: bool = True
+	browse_enabled: bool = False
 	max_topics: int = 10
 	max_duration_minutes: float = 8.0
 	scroll_interval_min_ms: int = 1200
@@ -465,15 +529,16 @@ class LinuxDoRunResult:
 	logged_in_user: str | None = None
 	browse_stats: BrowseStats | None = None
 	connect_progress: ConnectProgress | None = None
+	connect_error: str | None = None
 	error: str | None = None
 
 
 def load_linuxdo_browse_settings() -> LinuxDoBrowseSettings:
-	"""从环境变量加载浏览参数，兼容旧版 BROWSE_ENABLED。"""
+	"""从环境变量加载浏览参数，兼容旧版 BROWSE_ENABLED（默认与点赞一致暂时关闭）。"""
 	if os.getenv('LINUXDO_BROWSE_ENABLED') is not None:
-		browse_enabled = _env_bool('LINUXDO_BROWSE_ENABLED', True)
+		browse_enabled = _env_bool('LINUXDO_BROWSE_ENABLED', False)
 	else:
-		browse_enabled = _env_bool('BROWSE_ENABLED', True)
+		browse_enabled = _env_bool('BROWSE_ENABLED', False)
 
 	interval_min = _env_int('LINUXDO_SCROLL_INTERVAL_MIN_MS', 1200, minimum=300, maximum=60000)
 	interval_max = _env_int('LINUXDO_SCROLL_INTERVAL_MAX_MS', 2600, minimum=300, maximum=60000)
@@ -1259,27 +1324,61 @@ def parse_connect_html(html: str) -> ConnectProgress | None:
 	)
 
 
+async def _safe_page_title(page: Page) -> str:
+	if not hasattr(page, 'title'):
+		return ''
+	try:
+		title = await page.title()
+		return str(title or '').strip()
+	except Exception:
+		return ''
+
+
+def _redact_url_for_log(url: str) -> str:
+	"""返回不含 query/fragment 敏感参数的 host+path，便于安全排障。"""
+	if not url:
+		return ''
+	parts = urlsplit(url)
+	if not parts.netloc:
+		return parts.path[:120]
+	return f'{parts.scheme}://{parts.netloc}{parts.path}'
+
+
 async def wait_for_linuxdo_ready(page: Page, timeout_ms: int = 30_000) -> bool:
-	"""等待 Linux.do 页面或 Cloudflare 盾放行。"""
+	"""等待 Linux.do 页面或 Cloudflare 盾放行（遇到 Turnstile 时自动尝试一次点击过盾）。"""
 	try:
 		await page.wait_for_load_state('domcontentloaded', timeout=min(timeout_ms, 30_000))
 	except Exception:  # nosec B110
 		pass
 
+	first_wait_ms = min(timeout_ms, 20_000)
 	try:
-		await page.wait_for_function(_LINUXDO_READY_JS, timeout=min(timeout_ms, 30_000))
+		await page.wait_for_function(_LINUXDO_READY_JS, timeout=first_wait_ms)
 		return True
-	except Exception:
-		await asyncio.sleep(2)
+	except Exception:  # nosec B110
+		pass
+
+	# 首次等待未放行时，若检测到 Cloudflare Turnstile 验证框，尝试点击后给一段二次等待窗口
+	if await _try_click_cf_turnstile(page):
+		debug_print('[INFO] Linux.do 页面检测到 Cloudflare 验证框，已尝试点击并继续等待')
 		try:
-			title = await page.title()
-			return not bool(CF_CHALLENGE_RE.search(title or ''))
-		except Exception:
-			return False
+			await page.wait_for_function(_LINUXDO_READY_JS, timeout=min(timeout_ms, 15_000))
+			return True
+		except Exception:  # nosec B110
+			pass
+
+	await asyncio.sleep(2)
+	title = await _safe_page_title(page)
+	if title and CF_CHALLENGE_RE.search(title):
+		return False
+	try:
+		return bool(await page.evaluate(_LINUXDO_READY_JS))
+	except Exception:
+		return not bool(CF_CHALLENGE_RE.search(title)) if title else False
 
 
 async def check_linuxdo_logged_in(page: Page) -> tuple[bool, str | None]:
-	"""通过 Discourse /session/current.json 与 DOM 双重校验登录状态。"""
+	"""通过 Discourse /session/current.json、#data-preloaded 与 DOM 校验登录状态。"""
 	try:
 		info = await page.evaluate(_CHECK_LOGIN_JS)
 	except Exception as exc:
@@ -1288,24 +1387,56 @@ async def check_linuxdo_logged_in(page: Page) -> tuple[bool, str | None]:
 
 	if isinstance(info, dict) and info.get('loggedIn'):
 		username = info.get('username')
+		source = info.get('source')
+		api_status = info.get('apiStatus')
+		if source and source != 'session_api' and api_status not in (None, 200):
+			print(f'[WARN] Linux.do /session/current.json 返回 HTTP {api_status}，已通过 {source} 确认登录态')
 		return True, str(username).strip() if username else None
 	return False, None
 
 
 async def _add_linuxdo_cookies(context: BrowserContext, cookies_dict: dict[str, str]) -> int:
-	cookie_items = [
-		{
-			'name': name,
-			'value': value,
-			'domain': LINUXDO_DOMAIN,
-			'path': '/',
-			'secure': True,
-		}
-		for name, value in cookies_dict.items()
-		if name and value
-	]
-	if not cookie_items:
+	"""先清理同名旧认证 Cookie（保留 Cloudflare 盾 Cookie），再以 host-only 作用域注入，避免双 _forum_session 触发 CSRF 失败。"""
+	valid_items = [(name, value) for name, value in cookies_dict.items() if name and value]
+	if not valid_items:
 		return 0
+
+	# 仅清理可能冲突的认证/同名 Cookie，完整保留 cf_clearance 等 Cloudflare Cookie
+	if hasattr(context, 'clear_cookies'):
+		clear_names = {name for name, _ in valid_items} | set(LINUXDO_AUTH_COOKIE_NAMES)
+		for cookie_name in clear_names:
+			try:
+				await context.clear_cookies(name=cookie_name)
+			except TypeError:
+				# 兼容仅支持无参 clear_cookies() 的测试 mock，不误清全部 Cookie
+				break
+			except Exception:  # nosec B110
+				pass
+
+	cookie_items: list[dict[str, Any]] = []
+	for name, value in valid_items:
+		if name in LINUXDO_SHARED_COOKIE_NAMES:
+			cookie_items.append(
+				{
+					'name': name,
+					'value': value,
+					'domain': LINUXDO_DOMAIN,
+					'path': '/',
+					'secure': True,
+				}
+			)
+		else:
+			item: dict[str, Any] = {
+				'name': name,
+				'value': value,
+				'url': LINUXDO_HOME_URL,
+				'secure': True,
+				'sameSite': 'Lax',
+			}
+			if name in LINUXDO_AUTH_COOKIE_NAMES:
+				item['httpOnly'] = True
+			cookie_items.append(item)
+
 	await context.add_cookies(cookie_items)  # type: ignore[arg-type]
 	return len(cookie_items)
 
@@ -1459,14 +1590,19 @@ async def _try_like_topic(page: Page, account_name: str) -> bool:
 
 
 class _TopicTimingsTracker:
-	"""监听页面真实发出的 Discourse POST /topics/timings 响应，用于观测楼层阅读是否被记账。"""
+	"""监听页面真实发出的 Discourse POST /topics/timings 请求与响应，完整观测记账状态与失败原因。"""
 
 	def __init__(self, page: Page) -> None:
 		self._page = page
 		self.count = 0
+		self.requests_sent = 0
+		self.failed_statuses: list[int] = []
+		self.request_failures: list[str] = []
 		self.event = asyncio.Event()
 		self._attached = False
+		self._on_request = self._handle_request
 		self._on_response = self._handle_response
+		self._on_request_failed = self._handle_request_failed
 
 	@property
 	def attached(self) -> bool:
@@ -1475,18 +1611,36 @@ class _TopicTimingsTracker:
 	def attach(self) -> None:
 		if hasattr(self._page, 'on'):
 			try:
+				self._page.on('request', self._on_request)
 				self._page.on('response', self._on_response)
+				self._page.on('requestfailed', self._on_request_failed)
 				self._attached = True
 			except Exception:  # nosec B110
 				pass
 
 	def detach(self) -> None:
 		if self._attached and hasattr(self._page, 'remove_listener'):
-			try:
-				self._page.remove_listener('response', self._on_response)
-			except Exception:  # nosec B110
-				pass
+			for event_name, handler in (
+				('request', self._on_request),
+				('response', self._on_response),
+				('requestfailed', self._on_request_failed),
+			):
+				try:
+					self._page.remove_listener(event_name, handler)
+				except Exception:  # nosec B110
+					pass
 			self._attached = False
+
+	def _handle_request(self, request: Any) -> None:
+		try:
+			url = str(getattr(request, 'url', '') or '')
+			if '/topics/timings' not in url:
+				return
+			method = str(getattr(request, 'method', 'POST') or 'POST').upper()
+			if method == 'POST':
+				self.requests_sent += 1
+		except Exception:  # nosec B110
+			pass
 
 	def _handle_response(self, response: Any) -> None:
 		try:
@@ -1495,21 +1649,37 @@ class _TopicTimingsTracker:
 				return
 			request = getattr(response, 'request', None)
 			method = str(getattr(request, 'method', 'POST') or 'POST').upper()
+			if method != 'POST':
+				return
 			status = int(getattr(response, 'status', 0) or 0)
-			if method == 'POST' and 200 <= status < 300:
+			if 200 <= status < 300:
 				self.count += 1
 				self.event.set()
+			elif status > 0:
+				self.failed_statuses.append(status)
+		except Exception:  # nosec B110
+			pass
+
+	def _handle_request_failed(self, request: Any) -> None:
+		try:
+			url = str(getattr(request, 'url', '') or '')
+			if '/topics/timings' not in url:
+				return
+			failure = getattr(request, 'failure', None)
+			if failure:
+				self.request_failures.append(str(failure))
 		except Exception:  # nosec B110
 			pass
 
 
-async def _activate_reading_focus(page: Page) -> None:
-	"""激活标签页焦点并轻移鼠标，让 Discourse ScreenTrack 识别为真实活跃阅读。"""
+async def _activate_reading_focus(page: Page) -> tuple[bool | None, str | None]:
+	"""激活标签页真实窗口焦点（应对无 WM 的 Xvfb 环境），返回 (has_focus, visibility_state)。"""
 	if hasattr(page, 'bring_to_front'):
 		try:
 			await page.bring_to_front()
 		except Exception:  # nosec B110
 			pass
+
 	mouse = getattr(page, 'mouse', None)
 	if mouse is not None and hasattr(mouse, 'move'):
 		try:
@@ -1518,6 +1688,51 @@ async def _activate_reading_focus(page: Page) -> None:
 			await mouse.move(x, y)
 		except Exception:  # nosec B110
 			pass
+
+	# 点击页面非交互空白区域以触发真实浏览器 window focus，避免 Xvfb 下 document.hasFocus() 恒为 false
+	if mouse is not None and hasattr(mouse, 'click'):
+		try:
+			safe_point = await page.evaluate(
+				"""() => {
+					const candidates = [
+						[16, 220],
+						[16, 400],
+						[Math.max(20, window.innerWidth - 20), 260],
+					];
+					for (const [cx, cy] of candidates) {
+						const el = document.elementFromPoint(cx, cy);
+						if (!el || !el.closest('a, button, input, textarea, select, [role="button"]')) {
+							return { x: cx, y: cy };
+						}
+					}
+					return null;
+				}"""
+			)
+			if isinstance(safe_point, dict) and 'x' in safe_point and 'y' in safe_point:
+				await mouse.click(float(safe_point['x']), float(safe_point['y']))
+		except Exception:  # nosec B110
+			pass
+
+	try:
+		focus_state = await page.evaluate(
+			"""() => {
+				try { window.focus(); } catch (e) {}
+				return {
+					hasFocus: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : null,
+					visibilityState: document.visibilityState || null,
+				};
+			}"""
+		)
+		if isinstance(focus_state, dict):
+			has_focus = focus_state.get('hasFocus')
+			vis = focus_state.get('visibilityState')
+			return (
+				has_focus if isinstance(has_focus, bool) else None,
+				str(vis) if isinstance(vis, str) else None,
+			)
+	except Exception:  # nosec B110
+		pass
+	return None, None
 
 
 async def _scroll_like_human(page: Page, step: int) -> None:
@@ -1534,7 +1749,7 @@ async def _scroll_like_human(page: Page, step: int) -> None:
 	await page.evaluate('(s) => window.scrollBy({ top: s, behavior: "smooth" })', step)
 
 
-async def _flush_topic_timings_via_spa(page: Page, tracker: _TopicTimingsTracker, timeout_s: float = 3.5) -> None:
+async def _flush_topic_timings_via_spa(page: Page, tracker: _TopicTimingsTracker, timeout_s: float = 3.5) -> bool:
 	"""通过 Discourse 站内 SPA 路由切换离开话题，触发前端 ScreenTrack 自动 flush /topics/timings。"""
 	before_count = tracker.count
 	tracker.event.clear()
@@ -1546,6 +1761,7 @@ async def _flush_topic_timings_via_spa(page: Page, tracker: _TopicTimingsTracker
 			await page.evaluate(
 				"""() => {
 					const selectors = [
+						'.d-header .home-logo-wrapper-outlet a',
 						'header .title a[href="/"]',
 						'header a#site-logo',
 						'.d-header .title a',
@@ -1562,16 +1778,16 @@ async def _flush_topic_timings_via_spa(page: Page, tracker: _TopicTimingsTracker
 				}"""
 			)
 		)
-	except Exception:  # nosec B110
+	except Exception:
 		navigated_spa = False
 
 	if not tracker.attached:
-		return
+		return navigated_spa
 
 	if navigated_spa:
 		try:
 			await asyncio.wait_for(tracker.event.wait(), timeout=timeout_s)
-			return
+			return True
 		except TimeoutError:
 			pass
 
@@ -1581,6 +1797,112 @@ async def _flush_topic_timings_via_spa(page: Page, tracker: _TopicTimingsTracker
 			await asyncio.wait_for(tracker.event.wait(), timeout=min(1.5, timeout_s))
 		except TimeoutError:
 			pass
+
+	return navigated_spa
+
+
+async def _submit_topic_timings_fallback(
+	page: Page,
+	topic_id: int,
+	post_timings: dict[int, int],
+	topic_time_ms: int,
+) -> tuple[bool, int | None, str | None]:
+	"""当 Discourse 前端 ScreenTrack 未自动发送 /topics/timings 时，使用同源真实 CSRF Token 补发本次实际阅读楼层时长。"""
+	if topic_id <= 0 or not post_timings:
+		return False, None, 'empty_timings'
+
+	payload = {
+		'topicId': int(topic_id),
+		'topicTime': max(1000, min(int(topic_time_ms), 600_000)),
+		'timings': {str(post_num): max(1000, min(int(ms), 60_000)) for post_num, ms in sorted(post_timings.items())},
+	}
+	try:
+		result = await page.evaluate(
+			"""async (data) => {
+				try {
+					let csrf = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+					if (!csrf) {
+						const csrfResp = await fetch('/session/csrf.json', {
+							credentials: 'same-origin',
+							headers: {
+								Accept: 'application/json',
+								'X-Requested-With': 'XMLHttpRequest',
+							},
+						});
+						if (csrfResp.ok) {
+							const csrfJson = await csrfResp.json();
+							csrf = (csrfJson && csrfJson.csrf) || '';
+						}
+					}
+					if (!csrf) {
+						return { ok: false, status: null, error: 'missing_csrf_token' };
+					}
+
+					const params = new URLSearchParams();
+					params.set('topic_id', String(data.topicId));
+					params.set('topic_time', String(data.topicTime));
+					for (const [postNum, ms] of Object.entries(data.timings)) {
+						params.set(`timings[${postNum}]`, String(ms));
+					}
+
+					const resp = await fetch('/topics/timings', {
+						method: 'POST',
+						credentials: 'same-origin',
+						headers: {
+							'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+							'X-CSRF-Token': csrf,
+							'X-Requested-With': 'XMLHttpRequest',
+							'Discourse-Logged-In': 'true',
+							'Discourse-Present': 'true',
+						},
+						body: params.toString(),
+					});
+					return { ok: resp.ok, status: resp.status, error: resp.ok ? null : `http_${resp.status}` };
+				} catch (err) {
+					return { ok: false, status: null, error: String(err) };
+				}
+			}""",
+			payload,
+		)
+	except Exception as exc:
+		return False, None, str(exc)
+
+	if isinstance(result, dict):
+		ok = bool(result.get('ok'))
+		status_raw = result.get('status')
+		status = int(status_raw) if isinstance(status_raw, int) else None
+		err = str(result.get('error')) if result.get('error') else None
+		return ok, status, err
+	return False, None, 'unexpected_result'
+
+
+async def _open_topic_with_retry(
+	page: Page,
+	topic_url: str,
+	*,
+	account_name: str,
+	timeout_ms: int,
+	deadline: float,
+) -> bool:
+	"""打开话题页并在遭遇 Cloudflare 拦截/超时时打印告警并重试一次。"""
+	tid = extract_topic_id(topic_url) or topic_url
+	for attempt in range(2):
+		if attempt > 0 and time.monotonic() >= deadline:
+			return False
+		try:
+			await page.goto(topic_url, wait_until='domcontentloaded', timeout=timeout_ms)
+			ready = await wait_for_linuxdo_ready(page, timeout_ms)
+			if ready:
+				return True
+			title = await _safe_page_title(page)
+			reason = 'Cloudflare 验证未通过' if CF_CHALLENGE_RE.search(title) else '页面加载超时'
+			print(f'[WARN] {account_name}: 话题 #{tid} {reason} (尝试 {attempt + 1}/2, title={title!r})')
+		except Exception as exc:
+			print(f'[WARN] {account_name}: 打开话题失败 ({topic_url}, 尝试 {attempt + 1}/2): {exc}')
+
+		if attempt == 0 and time.monotonic() + 4.0 < deadline:
+			await asyncio.sleep(random.uniform(2.0, 3.5))  # nosec B311
+	return False
 
 
 async def read_single_topic(
@@ -1593,38 +1915,69 @@ async def read_single_topic(
 	timeout_ms: int = 30_000,
 	timings_counter: list[int] | None = None,
 ) -> tuple[bool, int, bool]:
-	"""按 AutoReader 3.6 拟人节奏阅读单个话题，并在离开前通过 SPA 路由触发 Discourse timings 上报。
+	"""按 AutoReader 3.6 拟人节奏阅读单个话题，并在离开前触发 Discourse timings 上报（含真实 CSRF 补发兜底）。
 
 	返回: (opened_ok, posts_seen, liked)
 	"""
 	tracker = _TopicTimingsTracker(page)
 	tracker.attach()
 	try:
-		try:
-			await page.goto(topic_url, wait_until='domcontentloaded', timeout=timeout_ms)
-			ready = await wait_for_linuxdo_ready(page, timeout_ms)
-			if not ready:
-				return False, 0, False
-		except Exception as exc:
-			print(f'[WARN] {account_name}: 打开话题失败 ({topic_url}): {exc}')
+		opened = await _open_topic_with_retry(
+			page,
+			topic_url,
+			account_name=account_name,
+			timeout_ms=timeout_ms,
+			deadline=deadline,
+		)
+		if not opened:
 			return False, 0, False
 
-		await _activate_reading_focus(page)
+		has_focus, vis_state = await _activate_reading_focus(page)
+		if has_focus is False:
+			debug_print(
+				f'[WARN] {account_name}: 页面窗口未获得系统焦点 (hasFocus=False, visibility={vis_state})，'
+				'Discourse 前端 ScreenTrack 可能暂停计时'
+			)
+
 		await asyncio.sleep(random.uniform(0.8, 1.8))  # nosec B311
 		liked = False
 		if settings.like_probability > 0 and random.random() < settings.like_probability:  # nosec B311
 			liked = await _try_like_topic(page, account_name)
 
 		max_posts_seen = 0
+		topic_id_num = int(extract_topic_id(topic_url) or 0)
+		seen_post_timings: dict[int, int] = {}
+		reading_started = time.monotonic()
+		last_sample_at = reading_started
+
+		def _record_visible_posts(metrics_obj: Any, elapsed_ms: int) -> None:
+			nonlocal topic_id_num
+			if not isinstance(metrics_obj, dict):
+				return
+			raw_tid = metrics_obj.get('topicId')
+			if isinstance(raw_tid, int) and raw_tid > 0 and topic_id_num <= 0:
+				topic_id_num = raw_tid
+			visible_nums = metrics_obj.get('visiblePostNumbers')
+			if isinstance(visible_nums, list):
+				per_step_ms = max(1000, min(elapsed_ms, 15_000))
+				for num in visible_nums:
+					if isinstance(num, int) and num > 0:
+						seen_post_timings[num] = min(60_000, seen_post_timings.get(num, 0) + per_step_ms)
+
 		for _ in range(settings.max_scrolls_per_topic):
 			if time.monotonic() >= deadline:
 				break
+
+			now = time.monotonic()
+			step_elapsed_ms = max(1000, int((now - last_sample_at) * 1000))
+			last_sample_at = now
 
 			metrics = await page.evaluate(_TOPIC_METRICS_JS)
 			posts_now = int(metrics.get('posts', 0)) if isinstance(metrics, dict) else 0
 			scroll_height = int(metrics.get('scrollHeight', 0)) if isinstance(metrics, dict) else 0
 			at_bottom = bool(metrics.get('atBottom', False)) if isinstance(metrics, dict) else False
 			max_posts_seen = max(max_posts_seen, posts_now)
+			_record_visible_posts(metrics, step_elapsed_ms)
 
 			if at_bottom:
 				remaining = deadline - time.monotonic()
@@ -1633,10 +1986,15 @@ async def read_single_topic(
 				wait_s = min(settings.next_bottom_wait_seconds(), remaining)
 				await asyncio.sleep(wait_s)
 
+				after_now = time.monotonic()
+				after_elapsed_ms = max(1000, int((after_now - last_sample_at) * 1000))
+				last_sample_at = after_now
+
 				after_metrics = await page.evaluate(_TOPIC_METRICS_JS)
 				after_posts = int(after_metrics.get('posts', 0)) if isinstance(after_metrics, dict) else 0
 				after_height = int(after_metrics.get('scrollHeight', 0)) if isinstance(after_metrics, dict) else 0
 				max_posts_seen = max(max_posts_seen, after_posts)
+				_record_visible_posts(after_metrics, after_elapsed_ms)
 
 				grew = after_height > scroll_height + 40 or after_posts > posts_now
 				if not grew:
@@ -1655,11 +2013,38 @@ async def read_single_topic(
 		if max_posts_seen > 0 and time.monotonic() < deadline + 5.0:
 			await _flush_topic_timings_via_spa(page, tracker)
 
+		# 若前端 ScreenTrack 未自动完成 2xx 上报，但已实际浏览到楼层，使用页面真实 CSRF Token 补发一次 timings
+		fallback_err: str | None = None
+		fallback_status: int | None = None
+		timings_total = tracker.count
+		if max_posts_seen > 0 and timings_total == 0 and topic_id_num > 0 and seen_post_timings:
+			topic_time_ms = max(1000, int((time.monotonic() - reading_started) * 1000))
+			before_fallback_count = tracker.count
+			fb_ok, fallback_status, fallback_err = await _submit_topic_timings_fallback(
+				page,
+				topic_id_num,
+				seen_post_timings,
+				topic_time_ms,
+			)
+			if fb_ok:
+				# 若 Playwright response 监听器已捕获该请求，直接沿用 tracker.count，否则计 1 次
+				timings_total = tracker.count if tracker.count > before_fallback_count else before_fallback_count + 1
+
 		if timings_counter is not None:
-			timings_counter.append(tracker.count)
-		debug_print(
-			f'[INFO] {account_name}: 话题阅读结束 (加载 {max_posts_seen} 楼, /topics/timings 上报 {tracker.count} 次)'
-		)
+			timings_counter.append(timings_total)
+
+		if max_posts_seen > 0 and timings_total == 0:
+			print(
+				f'[WARN] {account_name}: 话题 #{topic_id_num or "?"} 未成功上报 /topics/timings '
+				f'(requests={tracker.requests_sent}, failed_statuses={tracker.failed_statuses}, '
+				f'failures={tracker.request_failures}, has_focus={has_focus}, '
+				f'fallback_status={fallback_status}, fallback_err={fallback_err})'
+			)
+		else:
+			debug_print(
+				f'[INFO] {account_name}: 话题阅读结束 (加载 {max_posts_seen} 楼, '
+				f'/topics/timings 上报 {timings_total} 次)'
+			)
 		return True, max_posts_seen, liked
 	finally:
 		tracker.detach()
@@ -1686,6 +2071,10 @@ async def _collect_unread_topics(
 			try:
 				await page.goto(next_url, wait_until='domcontentloaded', timeout=timeout_ms)
 				if not await wait_for_linuxdo_ready(page, timeout_ms):
+					title = await _safe_page_title(page)
+					print(
+						f'[WARN] 读取话题列表未就绪 ({_redact_url_for_log(next_url)}, title={title!r})，切换下一个列表'
+					)
 					break
 				await asyncio.sleep(random.uniform(0.8, 1.5))  # nosec B311
 				extracted = await page.evaluate(_EXTRACT_TOPICS_JS)
@@ -1783,35 +2172,110 @@ async def browse_linuxdo_topics(
 	return stats, visited
 
 
+async def _click_turnstile_box(page: Page, box: Mapping[str, Any]) -> bool:
+	width = float(box.get('width', 0) or 0)
+	height = float(box.get('height', 0) or 0)
+	if width <= 0 or height <= 0:
+		return False
+	mouse = getattr(page, 'mouse', None)
+	if mouse is None or not hasattr(mouse, 'click'):
+		return False
+	# Turnstile 复选框通常位于验证框左侧约 28~35px、垂直居中位置
+	click_x = float(box['x']) + min(32.0, width * 0.15)
+	click_y = float(box['y']) + height / 2.0
+	if hasattr(mouse, 'move'):
+		try:
+			await mouse.move(click_x, click_y)
+		except Exception:  # nosec B110
+			pass
+	await mouse.click(click_x, click_y)
+	return True
+
+
 async def _try_click_cf_turnstile(page: Page) -> bool:
-	"""检测 Cloudflare Turnstile 验证框并尝试点击复选框区域。"""
+	"""检测 Cloudflare Turnstile 验证框（含 Closed Shadow DOM / 子 frame 与容器回退）并点击复选框区域。"""
 	try:
-		for selector in (
-			'iframe[src*="challenges.cloudflare.com"]',
-			'iframe[title*="Cloudflare"]',
-			'iframe[title*="challenge"]',
-		):
-			iframe = page.locator(selector).first
-			if await iframe.count() == 0 or not await iframe.is_visible():
-				continue
-			box = await iframe.bounding_box()
-			if not box or box['width'] <= 0 or box['height'] <= 0:
-				continue
-			# Turnstile 复选框通常位于 iframe 左侧约 28~35px、垂直居中位置
-			click_x = box['x'] + min(32.0, box['width'] * 0.15)
-			click_y = box['y'] + box['height'] / 2.0
-			await page.mouse.click(click_x, click_y)
-			return True
+		if hasattr(page, 'locator'):
+			for selector in (
+				'iframe[src*="challenges.cloudflare.com"]',
+				'iframe[title*="Cloudflare"]',
+				'iframe[title*="challenge"]',
+			):
+				iframe = page.locator(selector).first
+				if await iframe.count() == 0 or not await iframe.is_visible():
+					continue
+				box = await iframe.bounding_box()
+				if box and await _click_turnstile_box(page, box):
+					return True
+
+		# 穿透 Closed Shadow DOM：枚举 Playwright frames 中已加载的 Cloudflare challenge 帧
+		frames = getattr(page, 'frames', None)
+		if isinstance(frames, list):
+			for frame in frames:
+				frame_url = str(getattr(frame, 'url', '') or '')
+				if 'challenges.cloudflare.com' not in frame_url:
+					continue
+				try:
+					frame_el = await frame.frame_element()
+					box = await frame_el.bounding_box()
+					if box and await _click_turnstile_box(page, box):
+						return True
+				except Exception:  # nosec B112
+					continue
+
+		# 回退：定位主文档中的 Turnstile 外层宿主容器（Closed Shadow DOM 宿主元素）
+		if hasattr(page, 'locator'):
+			for container_selector in (
+				'.cf-turnstile',
+				'#turnstile-wrapper',
+				'[id*="turnstile"]',
+				'div:has(> input[name="cf-turnstile-response"])',
+			):
+				container = page.locator(container_selector).first
+				if await container.count() == 0 or not await container.is_visible():
+					continue
+				box = await container.bounding_box()
+				if box and box.get('width', 0) >= 120 and box.get('height', 0) >= 35:
+					if await _click_turnstile_box(page, box):
+						return True
 	except Exception:  # nosec B110
 		pass
 	return False
+
+
+async def _try_approve_connect_oauth(page: Page) -> bool:
+	"""检测 connect.linux.do 跳转至 linux.do OAuth 授权确认页时自动点击允许按钮。"""
+	current_url = str(getattr(page, 'url', '') or '')
+	parts = urlsplit(current_url)
+	if not parts.netloc.endswith('linux.do') or '/oauth2/authorize' not in parts.path:
+		return False
+	try:
+		clicked = bool(
+			await page.evaluate(
+				"""() => {
+					const buttons = [...document.querySelectorAll('button, input[type="submit"], a.btn')];
+					for (const btn of buttons) {
+						const text = (btn.innerText || btn.value || btn.getAttribute('aria-label') || '').trim();
+						if (/允许|授权|同意|authorize|approve|allow/i.test(text)) {
+							btn.click();
+							return true;
+						}
+					}
+					return false;
+				}"""
+			)
+		)
+		return clicked
+	except Exception:
+		return False
 
 
 async def fetch_connect_progress(
 	page: Page,
 	*,
 	account_name: str,
-	timeout_ms: int = 25_000,
+	timeout_ms: int = 60_000,
+	error_out: list[str] | None = None,
 ) -> ConnectProgress | None:
 	"""使用已登录浏览器访问 connect.linux.do 并解析信任级别进度。"""
 	print(f'[PROCESSING] {account_name}: 获取 connect.linux.do 浏览进度...')
@@ -1819,10 +2283,16 @@ async def fetch_connect_progress(
 		await page.goto(LINUXDO_CONNECT_URL, wait_until='domcontentloaded', timeout=timeout_ms)
 	except Exception as exc:
 		print(f'[WARN] {account_name}: 访问 connect.linux.do 失败: {exc}')
+		if error_out is not None:
+			error_out.append(f'访问失败: {str(exc)[:100]}')
 		return None
 
-	deadline = time.monotonic() + min(timeout_ms / 1000.0, 25.0)
-	turnstile_clicked = False
+	started_at = time.monotonic()
+	max_wait_s = min(timeout_ms / 1000.0, 60.0)
+	deadline = started_at + max_wait_s
+	turnstile_clicks = 0
+	last_turnstile_click_at = 0.0
+	oauth_approved = False
 	reloaded = False
 	saw_cf_challenge = False
 
@@ -1839,21 +2309,34 @@ async def fetch_connect_progress(
 		except Exception:  # nosec B110
 			pass
 
-		if not turnstile_clicked:
+		if not oauth_approved and await _try_approve_connect_oauth(page):
+			oauth_approved = True
+			print(f'[INFO] {account_name}: 检测到 connect.linux.do OAuth 授权确认页，已点击允许')
+			await asyncio.sleep(2.5)
+			continue
+
+		now = time.monotonic()
+		if turnstile_clicks < 2 and (now - last_turnstile_click_at) >= 8.0:
 			if await _try_click_cf_turnstile(page):
 				saw_cf_challenge = True
-				turnstile_clicked = True
-				print(f'[INFO] {account_name}: 检测到 connect.linux.do Cloudflare 验证框，已尝试点击验证')
-				await asyncio.sleep(3.0)
+				turnstile_clicks += 1
+				last_turnstile_click_at = time.monotonic()
+				print(
+					f'[INFO] {account_name}: 检测到 connect.linux.do Cloudflare 验证框，'
+					f'已尝试点击验证 ({turnstile_clicks}/2)'
+				)
+				await asyncio.sleep(3.5)
 				continue
 
-		if not reloaded and (deadline - time.monotonic()) < 10.0:
+		# 仅在等待超过 35s 且仍有充足剩余时间时刷新一次，避免打断进行中的 Cloudflare 自动验证
+		elapsed = now - started_at
+		if not reloaded and elapsed >= 35.0 and (deadline - now) >= 10.0:
 			reloaded = True
 			try:
-				title = await page.title()
-				if CF_CHALLENGE_RE.search(title or ''):
+				title = await _safe_page_title(page)
+				if CF_CHALLENGE_RE.search(title):
 					saw_cf_challenge = True
-				await page.reload(wait_until='domcontentloaded', timeout=10_000)
+				await page.reload(wait_until='domcontentloaded', timeout=15_000)
 			except Exception:  # nosec B110
 				pass
 
@@ -1869,11 +2352,27 @@ async def fetch_connect_progress(
 	except Exception:  # nosec B110
 		pass
 
+	final_title = await _safe_page_title(page)
+	if CF_CHALLENGE_RE.search(final_title):
+		saw_cf_challenge = True
+	final_url = _redact_url_for_log(str(getattr(page, 'url', '') or ''))
+
 	await save_login_screenshot(page, 'linuxdo', account_name, 'connect-unavailable')
 	if saw_cf_challenge:
-		print(f'[WARN] {account_name}: connect.linux.do 被 Cloudflare 人机验证拦截（建议开启代理或稍后重试）')
+		reason = '被 Cloudflare 人机验证拦截，建议开启代理并设置 LINUXDO_USE_PROXY=true'
+		print(
+			f'[WARN] {account_name}: connect.linux.do 被 Cloudflare 人机验证拦截 '
+			f'(url={final_url}, title={final_title!r}，建议开启代理并设置 LINUXDO_USE_PROXY=true)'
+		)
 	else:
-		print(f'[WARN] {account_name}: 未能解析到 connect.linux.do 进度（新号可能暂无数据或页面未加载完成）')
+		page_hint = final_title or final_url or '未知页面'
+		reason = f'未能解析到进度，当前页面: {page_hint}'
+		print(
+			f'[WARN] {account_name}: 未能解析到 connect.linux.do 进度 '
+			f'(url={final_url}, title={final_title!r}，新号可能暂无数据或需 OAuth 登录)'
+		)
+	if error_out is not None:
+		error_out.append(reason)
 	return None
 
 
@@ -1976,6 +2475,8 @@ def format_linuxdo_result(result: LinuxDoRunResult) -> str:
 
 	if result.connect_progress and result.connect_progress.has_data():
 		lines.extend(format_connect_progress(result.connect_progress))
+	elif result.connect_error:
+		lines.append(f'  Connect: 获取失败（{result.connect_error}）')
 
 	return '\n'.join(lines)
 
@@ -2038,10 +2539,12 @@ async def run_linuxdo_account(
 			timeout_ms=timeout_ms,
 		)
 
+		connect_errors: list[str] = []
 		connect_progress = await fetch_connect_progress(
 			page,
 			account_name=account.name,
 			timeout_ms=timeout_ms,
+			error_out=connect_errors,
 		)
 
 		return (
@@ -2052,6 +2555,7 @@ async def run_linuxdo_account(
 				logged_in_user=logged_user,
 				browse_stats=browse_stats,
 				connect_progress=connect_progress,
+				connect_error=connect_errors[0] if connect_progress is None and connect_errors else None,
 			),
 			updated_visited,
 		)
