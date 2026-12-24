@@ -51,6 +51,19 @@ load_dotenv()
 BALANCE_HASH_FILE = 'balance_hash.txt'
 
 
+DEFAULT_NOTIFY_TITLE = 'AnyRouter Check-in Alert'
+
+
+def get_notify_title() -> str:
+	"""获取通知标题，支持通过 CHECKIN_NOTIFY_TITLE 按工作流自定义。"""
+	return os.getenv('CHECKIN_NOTIFY_TITLE', '').strip() or DEFAULT_NOTIFY_TITLE
+
+
+def get_screenshot_artifact_prefix() -> str:
+	"""获取调试截图 artifact 前缀。"""
+	return os.getenv('CHECKIN_SCREENSHOT_ARTIFACT_PREFIX', '').strip() or 'checkin-screenshots'
+
+
 def load_balance_hash():
 	"""加载余额hash"""
 	try:
@@ -562,7 +575,7 @@ async def main():
 	if not accounts:
 		error_msg = '[FAILED] Unable to load account configuration, program exits'
 		print(error_msg)
-		notify.push_message('AnyRouter Check-in Alert', error_msg, msg_type='text')
+		notify.push_message(get_notify_title(), error_msg, msg_type='text')
 		sys.exit(1)
 
 	print(f'[INFO] Found {len(accounts)} account configurations')
@@ -700,13 +713,14 @@ async def main():
 			screenshot_hint = f'[SCREENSHOT] {len(screenshot_paths)} debug screenshot(s) saved'
 			if github_run_id and github_repo:
 				run_url = f'https://github.com/{github_repo}/actions/runs/{github_run_id}'
-				screenshot_hint += f'. Download artifact `checkin-screenshots-{github_run_id}` from: {run_url}'
+				artifact_name = f'{get_screenshot_artifact_prefix()}-{github_run_id}'
+				screenshot_hint += f'. Download artifact `{artifact_name}` from: {run_url}'
 			else:
 				screenshot_hint += ' to `checkin_screenshots/`'
 			notify_content += f'\n\n{screenshot_hint}'
 
 		print(notify_content)
-		notify.push_message('AnyRouter Check-in Alert', notify_content, msg_type='text')
+		notify.push_message(get_notify_title(), notify_content, msg_type='text')
 		print('[NOTIFY] Notification sent due to failures or balance changes')
 	else:
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')

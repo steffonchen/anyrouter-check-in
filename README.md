@@ -411,6 +411,20 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 uv run linuxdo_checkin.py
 ```
 
+## 多工作流独立拆分说明（GitHub Actions）
+
+仓库内置 4 套互不干扰的定时与手动工作流，可各自独立签到、独立缓存并独立配置钉钉推送群：
+
+| 工作流文件 | 定位 | 账号 Secret | 专属钉钉 Webhook（留空则回退 `DINGDING_WEBHOOK`） |
+| --- | --- | --- | --- |
+| `.github/workflows/anyrouter-checkin.yml` | AnyRouter 独立签到 | `ANYROUTER_ACCOUNTS` | `ANYROUTER_DINGDING_WEBHOOK` |
+| `.github/workflows/agentrouter-checkin.yml` | AgentRouter 独立签到 | `AGENTROUTER_ACCOUNTS` | `AGENTROUTER_DINGDING_WEBHOOK` |
+| `.github/workflows/linuxdo-checkin.yml` | Linux.do 独立签到 | `LINUXDO_ACCOUNTS` / `LINUXDO_COOKIES` | `LINUXDO_DINGDING_WEBHOOK` |
+| `.github/workflows/checkin.yml` | 通用公共签到（留给后续其他站点） | `COMMON_ACCOUNTS` | `DINGDING_WEBHOOK` |
+
+- 公共工作流 `checkin.yml` 在 `COMMON_ACCOUNTS` 未配置时会自动跳过，不会报错或发送无效通知。
+- 支持通过 `CHECKIN_NOTIFY_TITLE` 自定义 `checkin.py` 的推送标题（默认 `AnyRouter Check-in Alert`）。
+
 ## 开启通知
 
 脚本支持多种通知方式，可以通过配置以下环境变量开启，如果 `webhook` 有要求安全设置，例如钉钉，可以在新建机器人时选择自定义关键词，填写 `AnyRouter`。

@@ -109,7 +109,7 @@ jobs:
         LINUXDO_MAX_TOPICS: ${{ secrets.LINUXDO_MAX_TOPICS }}
         LINUXDO_MAX_DURATION_MINUTES: ${{ secrets.LINUXDO_MAX_DURATION_MINUTES }}
         LINUXDO_LIKE_PROBABILITY: ${{ secrets.LINUXDO_LIKE_PROBABILITY }}
-        DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
+        DINGDING_WEBHOOK: ${{ secrets.LINUXDO_DINGDING_WEBHOOK || secrets.DINGDING_WEBHOOK }}
         EMAIL_USER: ${{ secrets.EMAIL_USER }}
         EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
         EMAIL_TO: ${{ secrets.EMAIL_TO }}

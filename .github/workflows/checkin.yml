@@ -1,7 +1,7 @@
-name: AnyRouter 自动签到
+name: 通用站点自动签到
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '30 */6 * * *'
   workflow_dispatch:
     inputs:
       debug:
@@ -11,7 +11,7 @@ on:
         type: boolean
 
 jobs:
-  checkin:
+  common-checkin:
     runs-on: ubuntu-latest
     environment: production
     env:
@@ -19,17 +19,33 @@ jobs:
       PYTHONUNBUFFERED: 1
       DEBUG_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.debug == 'true' && 'true' || 'false' }}
     steps:
+    - name: 检查公共账号配置
+      id: check-config
+      env:
+        COMMON_ACCOUNTS: ${{ secrets.COMMON_ACCOUNTS }}
+      run: |
+        if [ -n "${COMMON_ACCOUNTS}" ]; then
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "[INFO] COMMON_ACCOUNTS 未配置，跳过本次公共通用签到"
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+        fi
+
     - uses: actions/checkout@v6
+      if: steps.check-config.outputs.enabled == 'true'
 
     - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      if: steps.check-config.outputs.enabled == 'true'
       with:
         version: "latest"
 
     - uses: actions/setup-python@v6
+      if: steps.check-config.outputs.enabled == 'true'
       with:
         python-version: '3.11'
 
     - name: 缓存 UV 依赖
+      if: steps.check-config.outputs.enabled == 'true'
       uses: actions/cache@v5
       id: uv-cache
       with:
@@ -39,17 +55,20 @@ jobs:
           ${{ runner.os }}-uv-
 
     - name: 安装依赖
+      if: steps.check-config.outputs.enabled == 'true'
       run: |
         uv sync --frozen
         echo "✅ 环境初始化完成"
 
     - name: 安装系统依赖
+      if: steps.check-config.outputs.enabled == 'true'
       run: |
         sudo apt-get update
         sudo apt-get install -y xvfb fonts-noto-color-emoji fonts-freefont-ttf fonts-unifont \
           fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf
 
     - name: 缓存 CloakBrowser 二进制
+      if: steps.check-config.outputs.enabled == 'true'
       uses: actions/cache@v5
       id: cloakbrowser-cache
       with:
@@ -59,28 +78,32 @@ jobs:
           ${{ runner.os }}-cloakbrowser-
 
     - name: 安装 CloakBrowser
+      if: steps.check-config.outputs.enabled == 'true'
       run: |
         uv run python -m cloakbrowser install
         echo "✅ CloakBrowser 安装完成"
 
-    - name: 恢复余额历史缓存
+    - name: 恢复公共站点余额历史缓存
+      if: steps.check-config.outputs.enabled == 'true'
       uses: actions/cache@v5
       with:
         path: balance_hash.txt
-        key: balance-hash-${{ github.ref_name }}-${{ github.run_id }}
+        key: common-balance-hash-${{ github.ref_name }}-${{ github.run_id }}
         restore-keys: |
-          balance-hash-${{ github.ref_name }}-
-          balance-hash-
+          common-balance-hash-${{ github.ref_name }}-
+          common-balance-hash-
 
-    - name: 恢复浏览器 Profile 缓存
+    - name: 恢复公共站点浏览器 Profile 缓存
+      if: steps.check-config.outputs.enabled == 'true'
       uses: actions/cache@v5
       with:
         path: .browser_profiles
-        key: browser-profiles-${{ runner.os }}-v1
+        key: common-browser-profiles-${{ runner.os }}-v1
         restore-keys: |
-          browser-profiles-${{ runner.os }}-
+          common-browser-profiles-${{ runner.os }}-
 
     - name: 配置代理
+      if: steps.check-config.outputs.enabled == 'true'
       env:
         SOFTETHER_VPN_CONFIG: ${{ secrets.SOFTETHER_VPN_CONFIG }}
         PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
@@ -91,13 +114,16 @@ jobs:
         PROXY_REQUIRED: false
       run: bash scripts/setup_proxy.sh
 
-    - name: 执行签到
+    - name: 执行公共站点签到
+      if: steps.check-config.outputs.enabled == 'true'
       env:
         DEBUG_MODE: ${{ env.DEBUG_MODE }}
         CHECKIN_HEADLESS: false
         CHECKIN_HUMANIZE: true
         CHECKIN_WAIT_TIMEOUT_MS: 120000
-        ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
+        CHECKIN_NOTIFY_TITLE: AnyRouter | Common Check-in
+        CHECKIN_SCREENSHOT_ARTIFACT_PREFIX: common-screenshots
+        ANYROUTER_ACCOUNTS: ${{ secrets.COMMON_ACCOUNTS }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
         EMAIL_USER: ${{ secrets.EMAIL_USER }}
@@ -120,28 +146,32 @@ jobs:
         xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
 
     - name: 上传调试截图
-      if: always() && env.DEBUG_MODE == 'true'
+      if: always() && steps.check-config.outputs.enabled == 'true' && env.DEBUG_MODE == 'true'
       env:
         HTTP_PROXY: ''
         HTTPS_PROXY: ''
       uses: actions/upload-artifact@v4
       with:
-        name: checkin-screenshots-${{ github.run_id }}
+        name: common-screenshots-${{ github.run_id }}
         path: checkin_screenshots/
         if-no-files-found: warn
         include-hidden-files: true
         retention-days: 14
 
     - name: 停止代理
-      if: always()
+      if: always() && steps.check-config.outputs.enabled == 'true'
       run: bash scripts/stop_proxy.sh
 
     - name: 执行结果
       if: always()
       run: |
-        echo "签到任务执行完成"
+        if [ "${{ steps.check-config.outputs.enabled }}" != "true" ]; then
+          echo "公共签到未配置 COMMON_ACCOUNTS，已跳过"
+          exit 0
+        fi
+        echo "公共站点签到任务执行完成"
         echo "时间: $(date)"
         if [ "${DEBUG_MODE}" = "true" ] && [ -d checkin_screenshots ] && [ "$(ls -A checkin_screenshots 2>/dev/null)" ]; then
-          echo "调试截图已上传为 artifact: checkin-screenshots-${{ github.run_id }}"
+          echo "调试截图已上传为 artifact: common-screenshots-${{ github.run_id }}"
           ls -la checkin_screenshots/
         fi
