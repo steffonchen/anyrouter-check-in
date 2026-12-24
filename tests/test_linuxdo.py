@@ -190,8 +190,12 @@ def test_parse_connect_html_supports_tl3_rings_and_legacy_table():
 	assert progress.badge == '已达到 TL3 要求'
 	assert progress.badge_met is True
 	assert len(progress.metrics) == 2
-	assert progress.metrics[0] == ConnectMetric(label='访问天数', current='55', target='50', met=True)
-	assert progress.metrics[1] == ConnectMetric(label='浏览话题', current='400', target='500', met=False)
+	assert progress.metrics[0] == ConnectMetric(
+		label='访问天数', current='55', target='50', met=True, section='活跃程度', kind='progress'
+	)
+	assert progress.metrics[1] == ConnectMetric(
+		label='浏览话题', current='400', target='500', met=False, section='活跃程度', kind='progress'
+	)
 
 	legacy_html = """
 	<table>
@@ -443,7 +447,8 @@ async def test_linuxdo_checkin_main_exits_and_notifies(monkeypatch, tmp_path):
 
 	assert exc_info.value.code == 0
 	assert len(pushed) == 1
-	assert pushed[0][0] == 'Linux.do Check-in'
+	assert pushed[0][0] == 'AnyRouter | Linux.do Check-in'
+	assert 'AnyRouter' in pushed[0][0]
 	assert '阅读 3 篇话题' in pushed[0][1]
 	assert json.loads(visited_file.read_text(encoding='utf-8')) == {'主号': ['42']}
 
@@ -507,6 +512,164 @@ def test_parse_linuxdo_cookies_supports_multiple_browser_formats():
 
 	# 5. 非法纯文本应返回空字典
 	assert parse_linuxdo_cookies('just-a-random-string-without-equals') == {}
+
+
+def test_parse_full_connect_card_all_three_sections_and_format():
+	full_html = """
+	<div class="card">
+		<div class="card-header mb-1">
+			<h2 class="card-title mb-0">信任级别 3 的要求</h2>
+			<span class="badge badge-danger">未达到</span>
+		</div>
+		<p class="card-subtitle mb-4">@demo_user · 过去 100 天内的数据</p>
+
+		<div class="tl3-section-title">活跃程度</div>
+		<div class="tl3-rings">
+			<div class="tl3-ring">
+				<div class="tl3-ring-circle unmet"><span class="tl3-ring-value"><span class="tl3-ring-current">6</span><span class="tl3-ring-target">/ 50</span></span></div>
+				<div class="tl3-ring-label">访问天数</div>
+			</div>
+			<div class="tl3-ring">
+				<div class="tl3-ring-circle unmet"><span class="tl3-ring-value"><span class="tl3-ring-current">9</span><span class="tl3-ring-target">/ 500</span></span></div>
+				<div class="tl3-ring-label">浏览话题</div>
+			</div>
+			<div class="tl3-ring">
+				<div class="tl3-ring-circle unmet"><span class="tl3-ring-value"><span class="tl3-ring-current">223</span><span class="tl3-ring-target">/ 20000</span></span></div>
+				<div class="tl3-ring-label">浏览帖子</div>
+			</div>
+		</div>
+
+		<div class="tl3-section-title">互动参与</div>
+		<div class="tl3-bars">
+			<div class="tl3-bar-item"><div class="tl3-bar-header"><span class="tl3-bar-label">回复话题</span><span class="tl3-bar-nums unmet">2/10</span></div><div class="tl3-bar-track"><div class="tl3-bar-fill unmet"></div></div></div>
+			<div class="tl3-bar-item"><div class="tl3-bar-header"><span class="tl3-bar-label">点赞</span><span class="tl3-bar-nums unmet">11/30</span></div><div class="tl3-bar-track"><div class="tl3-bar-fill unmet"></div></div></div>
+			<div class="tl3-bar-item"><div class="tl3-bar-header"><span class="tl3-bar-label">获赞</span><span class="tl3-bar-nums unmet">17/20</span></div><div class="tl3-bar-track"><div class="tl3-bar-fill unmet"></div></div></div>
+			<div class="tl3-bar-item"><div class="tl3-bar-header"><span class="tl3-bar-label">获赞天数</span><span class="tl3-bar-nums met">8/7</span></div><div class="tl3-bar-track"><div class="tl3-bar-fill met"></div></div></div>
+			<div class="tl3-bar-item"><div class="tl3-bar-header"><span class="tl3-bar-label">获赞用户</span><span class="tl3-bar-nums met">15/5</span></div><div class="tl3-bar-track"><div class="tl3-bar-fill met"></div></div></div>
+		</div>
+
+		<div class="tl3-section-title">合规记录</div>
+		<div class="tl3-quota">
+			<div class="tl3-quota-card met"><div class="tl3-quota-header"><span class="tl3-quota-label">被举报帖子</span><span class="tl3-quota-nums">0 / 5</span></div></div>
+			<div class="tl3-quota-card met"><div class="tl3-quota-header"><span class="tl3-quota-label">举报用户</span><span class="tl3-quota-nums">0 / 5</span></div></div>
+		</div>
+		<div class="tl3-veto">
+			<div class="tl3-veto-item met">
+				<div class="tl3-veto-inner">
+					<div class="tl3-veto-face tl3-veto-front"><div class="tl3-veto-body"><div class="tl3-veto-label">被禁言</div><div class="tl3-veto-desc">过去 6 个月</div></div><span class="tl3-veto-value">0</span></div>
+					<div class="tl3-veto-face tl3-veto-back"><div class="tl3-veto-body"><div class="tl3-veto-label">被禁言</div><div class="tl3-veto-desc">过去 6 个月</div></div><span class="tl3-veto-value">0</span></div>
+				</div>
+			</div>
+			<div class="tl3-veto-item met">
+				<div class="tl3-veto-inner">
+					<div class="tl3-veto-face tl3-veto-front"><div class="tl3-veto-body"><div class="tl3-veto-label">被封禁</div><div class="tl3-veto-desc">过去 6 个月</div></div><span class="tl3-veto-value">0</span></div>
+					<div class="tl3-veto-face tl3-veto-back"><div class="tl3-veto-body"><div class="tl3-veto-label">被封禁</div><div class="tl3-veto-desc">过去 6 个月</div></div><span class="tl3-veto-value">0</span></div>
+				</div>
+			</div>
+		</div>
+		<p class="status-unmet text-value">不符合信任级别 3 要求，继续加油。</p>
+	</div>
+	"""
+	progress = parse_connect_html(full_html)
+	assert progress is not None
+	assert progress.user == '@demo_user'
+	assert progress.title == '信任级别 3 的要求'
+	assert progress.badge == '未达到'
+	assert progress.badge_met is False
+	assert progress.status_text == '不符合信任级别 3 要求，继续加油。'
+	assert len(progress.metrics) == 12
+
+	labels = [m.label for m in progress.metrics]
+	assert labels == [
+		'访问天数',
+		'浏览话题',
+		'浏览帖子',
+		'回复话题',
+		'点赞',
+		'获赞',
+		'获赞天数',
+		'获赞用户',
+		'被举报帖子',
+		'举报用户',
+		'被禁言',
+		'被封禁',
+	]
+
+	formatted = format_linuxdo_result(
+		LinuxDoRunResult(
+			account_name='主号',
+			success=True,
+			auth_method='cookies',
+			browse_stats=BrowseStats(topics_read=10, posts_seen=120, elapsed_seconds=300.0),
+			connect_progress=progress,
+		)
+	)
+	for expected in (
+		'[活跃程度]',
+		'访问天数: 6 / 50 (12%)',
+		'浏览话题: 9 / 500 (2%)',
+		'浏览帖子: 223 / 20000 (1%)',
+		'[互动参与]',
+		'回复话题: 2 / 10 (20%)',
+		'点赞: 11 / 30 (37%)',
+		'获赞: 17 / 20 (85%)',
+		'获赞天数: 8 / 7 ✅',
+		'获赞用户: 15 / 5 ✅',
+		'[合规记录]',
+		'被举报帖子: 0 / 5 ✅',
+		'举报用户: 0 / 5 ✅',
+		'被禁言 (过去 6 个月): 0 ✅',
+		'被封禁 (过去 6 个月): 0 ✅',
+		'状态: 不符合信任级别 3 要求，继续加油。',
+	):
+		assert expected in formatted
+
+
+def test_load_linuxdo_accounts_multi_from_cookies_env(monkeypatch):
+	# 1. 多行独立账号 Cookie（每行包含各自的 _t）
+	_clear_linuxdo_env(monkeypatch)
+	monkeypatch.setenv(
+		'LINUXDO_COOKIES',
+		'_t=token_a; _forum_session=sess_a\n_t=token_b; _forum_session=sess_b',
+	)
+	accounts = load_linuxdo_accounts()
+	assert accounts is not None
+	assert len(accounts) == 2
+	assert accounts[0].name == 'LinuxDo 1'
+	assert accounts[0].parsed_cookies() == {'_t': 'token_a', '_forum_session': 'sess_a'}
+	assert accounts[1].name == 'LinuxDo 2'
+	assert accounts[1].parsed_cookies() == {'_t': 'token_b', '_forum_session': 'sess_b'}
+
+	# 2. JSON 多账号数组误填在 LINUXDO_COOKIES 中
+	monkeypatch.setenv(
+		'LINUXDO_COOKIES',
+		json.dumps(
+			[
+				{'name': '号A', 'cookies': '_t=a1; _forum_session=s1'},
+				{'name': '号B', 'cookies': '_t=b1; _forum_session=s2'},
+			]
+		),
+	)
+	accounts2 = load_linuxdo_accounts()
+	assert accounts2 is not None
+	assert [a.name for a in accounts2] == ['号A', '号B']
+
+	# 3. 单账号分两行写（一行 _t，一行 _forum_session）不应误拆成 2 个账号
+	monkeypatch.setenv('LINUXDO_COOKIES', '_t=single_t\n_forum_session=single_sess')
+	accounts3 = load_linuxdo_accounts()
+	assert accounts3 is not None
+	assert len(accounts3) == 1
+	assert accounts3[0].parsed_cookies() == {'_t': 'single_t', '_forum_session': 'single_sess'}
+
+	# 4. 单账号插件导出的 Cookie JSON 数组（name/value 对象）不应误拆成多账号
+	monkeypatch.setenv(
+		'LINUXDO_COOKIES',
+		json.dumps([{'name': '_t', 'value': 'ext_t'}, {'name': '_forum_session', 'value': 'ext_s'}]),
+	)
+	accounts4 = load_linuxdo_accounts()
+	assert accounts4 is not None
+	assert len(accounts4) == 1
+	assert accounts4[0].parsed_cookies() == {'_t': 'ext_t', '_forum_session': 'ext_s'}
 
 
 def test_parse_connect_snapshot_handles_partial_and_badge_text():

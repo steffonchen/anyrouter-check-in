@@ -116,6 +116,58 @@ _CONNECT_SNAPSHOT_JS = """() => {
 		}
 	});
 
+	const bars = [];
+	document.querySelectorAll('.tl3-bar-item').forEach((item) => {
+		const label = (item.querySelector('.tl3-bar-label')?.textContent || '').trim();
+		const numsEl = item.querySelector('.tl3-bar-nums');
+		const nums = (numsEl?.textContent || '').trim();
+		const fillEl = item.querySelector('.tl3-bar-fill');
+		let met = null;
+		if (numsEl?.classList.contains('met') || fillEl?.classList.contains('met')) {
+			met = true;
+		} else if (numsEl?.classList.contains('unmet') || fillEl?.classList.contains('unmet')) {
+			met = false;
+		}
+		if (label && nums) {
+			bars.push({ label, nums, met });
+		}
+	});
+
+	const quotas = [];
+	document.querySelectorAll('.tl3-quota-card').forEach((card) => {
+		const label = (card.querySelector('.tl3-quota-label')?.textContent || '').trim();
+		const nums = (card.querySelector('.tl3-quota-nums')?.textContent || '').trim();
+		let met = null;
+		if (card.classList.contains('met')) met = true;
+		else if (card.classList.contains('unmet')) met = false;
+		if (label && nums) {
+			quotas.push({ label, nums, met });
+		}
+	});
+
+	const vetos = [];
+	document.querySelectorAll('.tl3-veto-item').forEach((item) => {
+		const face = item.querySelector('.tl3-veto-front') || item;
+		const label = (face.querySelector('.tl3-veto-label')?.textContent || '').trim();
+		const desc = (face.querySelector('.tl3-veto-desc')?.textContent || '').trim();
+		const value = (face.querySelector('.tl3-veto-value')?.textContent || '').trim();
+		let met = null;
+		if (item.classList.contains('met')) met = true;
+		else if (item.classList.contains('unmet')) met = false;
+		if (label && value !== '') {
+			vetos.push({ label, desc, value, met });
+		}
+	});
+
+	const titleEl = document.querySelector('.card-header .card-title');
+	const title = titleEl ? titleEl.textContent.trim() : null;
+
+	const subtitleEl = document.querySelector('.card-subtitle');
+	const subtitle = subtitleEl ? subtitleEl.textContent.trim() : null;
+
+	const statusEl = document.querySelector('.status-met, .status-unmet');
+	const statusText = statusEl ? statusEl.textContent.trim() : null;
+
 	const userEl = document.querySelector('.user-menu-info .text-primary');
 	const user = userEl ? userEl.textContent.trim() : null;
 
@@ -127,9 +179,14 @@ _CONNECT_SNAPSHOT_JS = """() => {
 
 	const badgeEl = document.querySelector('.card-header .badge');
 	const badge = badgeEl ? badgeEl.textContent.trim() : null;
-	const badgeMet = badgeEl
-		? badgeEl.classList.contains('badge-success') || badgeEl.classList.contains('met')
-		: null;
+	let badgeMet = null;
+	if (badgeEl) {
+		if (badgeEl.classList.contains('badge-success') || badgeEl.classList.contains('met')) {
+			badgeMet = true;
+		} else if (badgeEl.classList.contains('badge-danger') || badgeEl.classList.contains('unmet')) {
+			badgeMet = false;
+		}
+	}
 
 	const tableRows = [];
 	document.querySelectorAll('table tr').forEach((row) => {
@@ -139,7 +196,20 @@ _CONNECT_SNAPSHOT_JS = """() => {
 		}
 	});
 
-	return { rings, user, trustText, badge, badgeMet, tableRows };
+	return {
+		rings,
+		bars,
+		quotas,
+		vetos,
+		title,
+		subtitle,
+		statusText,
+		user,
+		trustText,
+		badge,
+		badgeMet,
+		tableRows,
+	};
 }"""
 
 
@@ -350,6 +420,9 @@ class ConnectMetric:
 	current: str
 	target: str | None = None
 	met: bool | None = None
+	section: str | None = None
+	desc: str | None = None
+	kind: str = 'progress'
 
 
 @dataclass
@@ -360,6 +433,9 @@ class ConnectProgress:
 	trust_level: str | None = None
 	badge: str | None = None
 	badge_met: bool | None = None
+	title: str | None = None
+	subtitle: str | None = None
+	status_text: str | None = None
 	metrics: list[ConnectMetric] = field(default_factory=list)
 	source: str = 'unknown'
 
@@ -433,12 +509,110 @@ def load_linuxdo_browse_settings() -> LinuxDoBrowseSettings:
 	)
 
 
+def _build_accounts_from_json_list(
+	payload: list[Any], default_use_proxy: bool, env_name: str
+) -> list[LinuxDoAccount] | None:
+	"""从 JSON 数组构建多个 LinuxDoAccount（兼容账号对象列表或 Cookie 字符串列表）。"""
+	accounts: list[LinuxDoAccount] = []
+	for index, item in enumerate(payload):
+		if isinstance(item, str):
+			account = LinuxDoAccount(
+				name=f'LinuxDo {index + 1}',
+				cookies=item,
+				use_proxy=default_use_proxy,
+				persist_profile=True,
+			)
+			if not account.has_cookies():
+				print(f'ERROR: {env_name} 第 {index + 1} 项 Cookie 格式无效')
+				return None
+			accounts.append(account)
+			continue
+
+		if not isinstance(item, dict):
+			print(f'ERROR: {env_name} 第 {index + 1} 项必须是 JSON 对象或 Cookie 字符串')
+			return None
+
+		raw_name = item.get('name')
+		if 'name' in item and (not isinstance(raw_name, str) or not raw_name.strip()):
+			print(f'ERROR: {env_name} 第 {index + 1} 项 name 不能为空')
+			return None
+		name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'LinuxDo {index + 1}'
+
+		username_val = item.get('username') or item.get('email')
+		password_val = item.get('password')
+		username = username_val.strip() if isinstance(username_val, str) and username_val.strip() else None
+		password = password_val if isinstance(password_val, str) and password_val else None
+
+		account = LinuxDoAccount(
+			name=name,
+			cookies=item.get('cookies'),
+			username=username,
+			password=password,
+			use_proxy=_parse_bool_value(item.get('use_proxy'), default_use_proxy),
+			persist_profile=_parse_bool_value(item.get('persist_profile'), True),
+		)
+		if not account.has_cookies() and not account.has_credentials():
+			print(f'ERROR: {env_name} 第 {index + 1} 项至少需要 cookies 或 username+password')
+			return None
+		accounts.append(account)
+
+	return accounts
+
+
+def _try_parse_multi_accounts_from_cookies_env(
+	cookies_str: str,
+	default_use_proxy: bool,
+) -> list[LinuxDoAccount] | None:
+	"""容错识别误填在 LINUXDO_COOKIES 里的多账号格式（JSON 多账号数组或多行独立账号 Cookie）。"""
+	text = cookies_str.strip()
+
+	# 1. JSON 数组：仅当元素为账号对象（含 cookies/username/email）或字符串列表时视为多账号，
+	#    避免把单账号浏览器扩展导出的 [{"name": "_t", "value": "..."}] 误判为多账号。
+	if text.startswith('[') and text.endswith(']'):
+		try:
+			payload = json.loads(text)
+		except json.JSONDecodeError:
+			payload = None
+		if isinstance(payload, list) and payload:
+			is_str_list = all(isinstance(item, str) for item in payload)
+			is_account_dict_list = all(
+				isinstance(item, dict) and any(k in item for k in ('cookies', 'username', 'email', 'password'))
+				for item in payload
+			)
+			if is_str_list or is_account_dict_list:
+				return _build_accounts_from_json_list(payload, default_use_proxy, 'LINUXDO_COOKIES')
+
+	# 2. 多行独立 Cookie 串：每行都含 _t= 或 _forum_session=（排除 DevTools Tab 表格）
+	if '\t' not in text:
+		non_empty_lines = [line.strip() for line in text.splitlines() if line.strip() and line.strip() != '---']
+		if len(non_empty_lines) >= 2:
+			parsed_lines = [parse_linuxdo_cookies(line) for line in non_empty_lines]
+			if all(('_t' in ck or '_forum_session' in ck) for ck in parsed_lines):
+				# 只有存在至少两份重复核心 Cookie 键（如两行都含 _t，或两行都含 _forum_session）时才拆分为多账号，
+				# 防止把同一账号拆成两行写（一行 _t=...、下一行 _forum_session=...）误拆。
+				t_count = sum(1 for ck in parsed_lines if '_t' in ck)
+				sess_count = sum(1 for ck in parsed_lines if '_forum_session' in ck)
+				if t_count >= 2 or sess_count >= 2:
+					return [
+						LinuxDoAccount(
+							name=f'LinuxDo {idx + 1}',
+							cookies=line,
+							use_proxy=default_use_proxy,
+							persist_profile=True,
+						)
+						for idx, line in enumerate(non_empty_lines)
+					]
+
+	return None
+
+
 def load_linuxdo_accounts() -> list[LinuxDoAccount] | None:
 	"""加载 Linux.do 账号配置。
 
 	优先级：
 	1. LINUXDO_ACCOUNTS（JSON 数组，支持多账号）
-	2. 单账号环境变量 LINUXDO_COOKIES / LINUXDO_USERNAME / LINUXDO_PASSWORD（兼容旧版 USERNAME / PASSWORD）
+	2. 单账号环境变量 LINUXDO_COOKIES / LINUXDO_USERNAME / LINUXDO_PASSWORD（兼容旧版 USERNAME / PASSWORD，
+	   并兼容在 LINUXDO_COOKIES 中填入多账号 JSON 数组或多行独立 Cookie）
 	"""
 	default_use_proxy = _env_bool('LINUXDO_USE_PROXY', False)
 	accounts_raw = os.getenv('LINUXDO_ACCOUNTS', '').strip()
@@ -454,41 +628,19 @@ def load_linuxdo_accounts() -> list[LinuxDoAccount] | None:
 			print('ERROR: LINUXDO_ACCOUNTS 必须为非空 JSON 数组 [...]')
 			return None
 
-		accounts: list[LinuxDoAccount] = []
-		for index, item in enumerate(payload):
-			if not isinstance(item, dict):
-				print(f'ERROR: LINUXDO_ACCOUNTS 第 {index + 1} 项必须是 JSON 对象')
-				return None
-
-			raw_name = item.get('name')
-			if 'name' in item and (not isinstance(raw_name, str) or not raw_name.strip()):
-				print(f'ERROR: LINUXDO_ACCOUNTS 第 {index + 1} 项 name 不能为空')
-				return None
-			name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'LinuxDo {index + 1}'
-
-			username_val = item.get('username') or item.get('email')
-			password_val = item.get('password')
-			username = username_val.strip() if isinstance(username_val, str) and username_val.strip() else None
-			password = password_val if isinstance(password_val, str) and password_val else None
-
-			account = LinuxDoAccount(
-				name=name,
-				cookies=item.get('cookies'),
-				username=username,
-				password=password,
-				use_proxy=_parse_bool_value(item.get('use_proxy'), default_use_proxy),
-				persist_profile=_parse_bool_value(item.get('persist_profile'), True),
-			)
-			if not account.has_cookies() and not account.has_credentials():
-				print(f'ERROR: LINUXDO_ACCOUNTS 第 {index + 1} 项至少需要 cookies 或 username+password')
-				return None
-			accounts.append(account)
-
-		return accounts
+		return _build_accounts_from_json_list(payload, default_use_proxy, 'LINUXDO_ACCOUNTS')
 
 	cookies_str = os.getenv('LINUXDO_COOKIES', '').strip() or None
 	username = os.getenv('LINUXDO_USERNAME', '').strip() or None
 	password = os.getenv('LINUXDO_PASSWORD', '') or None
+
+	if cookies_str:
+		multi_accounts = _try_parse_multi_accounts_from_cookies_env(cookies_str, default_use_proxy)
+		if multi_accounts is not None:
+			print(
+				f'[INFO] 从 LINUXDO_COOKIES 自动识别到 {len(multi_accounts)} 个账号（多账号建议改用 LINUXDO_ACCOUNTS）'
+			)
+			return multi_accounts
 
 	# 仅在未配置任何 LINUXDO_* 凭据且旧版 USERNAME+PASSWORD 成对存在时启用兼容，避免误读系统 USERNAME 变量。
 	if not cookies_str and not username and not password:
@@ -595,13 +747,48 @@ def _compute_met(current_text: str, target_text: str | None, explicit_met: bool 
 	return cur >= tgt
 
 
+def _split_ratio_text(text: str) -> tuple[str, str | None]:
+	"""将 "2/10" 或 "0 / 5" 拆分为 (current, target)。"""
+	cleaned = text.strip()
+	if '/' not in cleaned:
+		return cleaned, None
+	left, _, right = cleaned.partition('/')
+	return left.strip(), right.strip() or None
+
+
+def _compute_quota_met(current_text: str, target_text: str | None, explicit_met: bool | None) -> bool | None:
+	if explicit_met is not None:
+		return explicit_met
+	if not target_text:
+		return None
+	cur = _parse_number(current_text)
+	tgt = _parse_number(target_text)
+	if cur is None or tgt is None:
+		return None
+	return cur <= tgt
+
+
 def parse_connect_snapshot(snapshot: dict[str, Any]) -> ConnectProgress | None:
-	"""将页面采集到的 Connect DOM 快照转为结构化进度（兼容新版 .tl3-ring 与旧版 table）。"""
+	"""将页面采集到的 Connect DOM 快照转为结构化进度（完整覆盖活跃程度、互动参与、合规记录，兼容旧版 table）。"""
 	if not isinstance(snapshot, dict):
 		return None
 
+	title_raw = snapshot.get('title')
+	title = title_raw.strip() if isinstance(title_raw, str) and title_raw.strip() else None
+
+	subtitle_raw = snapshot.get('subtitle')
+	subtitle = subtitle_raw.strip() if isinstance(subtitle_raw, str) and subtitle_raw.strip() else None
+
+	status_raw = snapshot.get('statusText')
+	status_text = status_raw.strip() if isinstance(status_raw, str) and status_raw.strip() else None
+
 	user = snapshot.get('user')
 	user_str = user.strip() if isinstance(user, str) and user.strip() else None
+	if not user_str and subtitle:
+		# 例: "@username · 过去 100 天内的数据"
+		head = subtitle.split('·', 1)[0].strip()
+		if head.startswith('@') and len(head) > 1:
+			user_str = head
 
 	trust_level: str | None = None
 	trust_text = snapshot.get('trustText')
@@ -614,14 +801,20 @@ def parse_connect_snapshot(snapshot: dict[str, Any]) -> ConnectProgress | None:
 	badge = badge_raw.strip() if isinstance(badge_raw, str) and badge_raw.strip() else None
 	badge_met_raw = snapshot.get('badgeMet')
 	badge_met: bool | None = badge_met_raw if isinstance(badge_met_raw, bool) else None
-	if badge and badge_met is not True and '达到' in badge and '未达到' not in badge:
+	if badge and badge_met is None:
+		if '未达到' in badge:
+			badge_met = False
+		elif '达到' in badge:
+			badge_met = True
+	elif badge and badge_met is not True and '达到' in badge and '未达到' not in badge:
 		badge_met = True
 
 	metrics: list[ConnectMetric] = []
-	source = 'unknown'
+	source_parts: list[str] = []
 
 	rings = snapshot.get('rings')
 	if isinstance(rings, list) and rings:
+		added = 0
 		for ring in rings:
 			if not isinstance(ring, dict):
 				continue
@@ -638,10 +831,99 @@ def parse_connect_snapshot(snapshot: dict[str, Any]) -> ConnectProgress | None:
 					current=current,
 					target=target or None,
 					met=_compute_met(current, target, explicit_met),
+					section='活跃程度',
+					kind='progress',
 				)
 			)
-		if metrics:
-			source = 'tl3-ring'
+			added += 1
+		if added:
+			source_parts.append('tl3-ring')
+
+	bars = snapshot.get('bars')
+	if isinstance(bars, list) and bars:
+		added = 0
+		for bar in bars:
+			if not isinstance(bar, dict):
+				continue
+			label = str(bar.get('label') or '').strip()
+			nums = str(bar.get('nums') or '').strip()
+			explicit_met = bar.get('met') if isinstance(bar.get('met'), bool) else None
+			if not label or not nums:
+				continue
+			current, target = _split_ratio_text(nums)
+			metrics.append(
+				ConnectMetric(
+					label=label,
+					current=current,
+					target=target,
+					met=_compute_met(current, target, explicit_met),
+					section='互动参与',
+					kind='progress',
+				)
+			)
+			added += 1
+		if added:
+			source_parts.append('tl3-bars')
+
+	quotas = snapshot.get('quotas')
+	if isinstance(quotas, list) and quotas:
+		added = 0
+		for quota in quotas:
+			if not isinstance(quota, dict):
+				continue
+			label = str(quota.get('label') or '').strip()
+			nums = str(quota.get('nums') or '').strip()
+			explicit_met = quota.get('met') if isinstance(quota.get('met'), bool) else None
+			if not label or not nums:
+				continue
+			current, target = _split_ratio_text(nums)
+			metrics.append(
+				ConnectMetric(
+					label=label,
+					current=current,
+					target=target,
+					met=_compute_quota_met(current, target, explicit_met),
+					section='合规记录',
+					kind='quota',
+				)
+			)
+			added += 1
+		if added:
+			source_parts.append('tl3-quota')
+
+	vetos = snapshot.get('vetos')
+	if isinstance(vetos, list) and vetos:
+		added = 0
+		for veto in vetos:
+			if not isinstance(veto, dict):
+				continue
+			label = str(veto.get('label') or '').strip()
+			desc = str(veto.get('desc') or '').strip() or None
+			value = str(veto.get('value') if veto.get('value') is not None else '').strip()
+			explicit_met = veto.get('met') if isinstance(veto.get('met'), bool) else None
+			if not label or value == '':
+				continue
+			met = explicit_met
+			if met is None:
+				val_num = _parse_number(value)
+				if val_num is not None:
+					met = val_num == 0
+			metrics.append(
+				ConnectMetric(
+					label=label,
+					current=value,
+					target=None,
+					met=met,
+					section='合规记录',
+					desc=desc,
+					kind='veto',
+				)
+			)
+			added += 1
+		if added:
+			source_parts.append('tl3-veto')
+
+	source = '+'.join(source_parts) if source_parts else 'unknown'
 
 	if not metrics:
 		table_rows = snapshot.get('tableRows')
@@ -670,6 +952,9 @@ def parse_connect_snapshot(snapshot: dict[str, Any]) -> ConnectProgress | None:
 		trust_level=trust_level,
 		badge=badge,
 		badge_met=badge_met,
+		title=title,
+		subtitle=subtitle,
+		status_text=status_text,
 		metrics=metrics,
 		source=source,
 	)
@@ -677,12 +962,18 @@ def parse_connect_snapshot(snapshot: dict[str, Any]) -> ConnectProgress | None:
 
 
 class _ConnectHTMLParser(HTMLParser):
-	"""零第三方依赖的 Connect 页面 HTML 解析器（支持 .tl3-ring 与 table 回退）。"""
+	"""零第三方依赖的 Connect 页面 HTML 解析器（支持新版 tl3 全区块与旧版 table 回退）。"""
 
 	def __init__(self) -> None:
 		super().__init__()
 		self.rings: list[dict[str, Any]] = []
+		self.bars: list[dict[str, Any]] = []
+		self.quotas: list[dict[str, Any]] = []
+		self.vetos: list[dict[str, Any]] = []
 		self.table_rows: list[list[str]] = []
+		self.title: str | None = None
+		self.subtitle: str | None = None
+		self.status_text: str | None = None
 		self.user: str | None = None
 		self.trust_text: str | None = None
 		self.badge: str | None = None
@@ -691,6 +982,13 @@ class _ConnectHTMLParser(HTMLParser):
 		self._stack: list[tuple[str, set[str]]] = []
 		self._current_ring: dict[str, Any] | None = None
 		self._ring_field: str | None = None
+		self._current_bar: dict[str, Any] | None = None
+		self._bar_field: str | None = None
+		self._current_quota: dict[str, Any] | None = None
+		self._quota_field: str | None = None
+		self._current_veto: dict[str, Any] | None = None
+		self._veto_field: str | None = None
+		self._in_veto_front = False
 		self._in_td = False
 		self._current_row: list[str] | None = None
 		self._cell_buf: list[str] = []
@@ -705,11 +1003,15 @@ class _ConnectHTMLParser(HTMLParser):
 		attr_map = dict(attrs)
 		classes = set((attr_map.get('class') or '').split())
 
+		# 1. 活跃程度 (.tl3-ring)
 		if 'tl3-ring' in classes:
 			self._current_ring = {'label': '', 'current': '', 'target': '', 'met': None}
 		elif self._current_ring is not None:
 			if 'tl3-ring-circle' in classes:
-				self._current_ring['met'] = 'met' in classes
+				if 'met' in classes:
+					self._current_ring['met'] = True
+				elif 'unmet' in classes:
+					self._current_ring['met'] = False
 			elif 'tl3-ring-label' in classes:
 				self._ring_field = 'label'
 			elif 'tl3-ring-current' in classes:
@@ -717,6 +1019,51 @@ class _ConnectHTMLParser(HTMLParser):
 			elif 'tl3-ring-target' in classes:
 				self._ring_field = 'target'
 
+		# 2. 互动参与 (.tl3-bar-item)
+		if 'tl3-bar-item' in classes:
+			self._current_bar = {'label': '', 'nums': '', 'met': None}
+		elif self._current_bar is not None:
+			if 'tl3-bar-label' in classes:
+				self._bar_field = 'label'
+			elif 'tl3-bar-nums' in classes:
+				self._bar_field = 'nums'
+				if 'met' in classes:
+					self._current_bar['met'] = True
+				elif 'unmet' in classes:
+					self._current_bar['met'] = False
+			elif 'tl3-bar-fill' in classes and self._current_bar['met'] is None:
+				if 'met' in classes:
+					self._current_bar['met'] = True
+				elif 'unmet' in classes:
+					self._current_bar['met'] = False
+
+		# 3. 合规记录-配额 (.tl3-quota-card)
+		if 'tl3-quota-card' in classes:
+			met_val: bool | None = True if 'met' in classes else (False if 'unmet' in classes else None)
+			self._current_quota = {'label': '', 'nums': '', 'met': met_val}
+		elif self._current_quota is not None:
+			if 'tl3-quota-label' in classes:
+				self._quota_field = 'label'
+			elif 'tl3-quota-nums' in classes:
+				self._quota_field = 'nums'
+
+		# 4. 合规记录-一票否决 (.tl3-veto-item，仅采集 .tl3-veto-front 避免正反面重复)
+		if 'tl3-veto-item' in classes:
+			met_val = True if 'met' in classes else (False if 'unmet' in classes else None)
+			self._current_veto = {'label': '', 'desc': '', 'value': '', 'met': met_val}
+			self._in_veto_front = False
+		elif self._current_veto is not None:
+			if 'tl3-veto-front' in classes:
+				self._in_veto_front = True
+			elif self._in_veto_front:
+				if 'tl3-veto-label' in classes:
+					self._veto_field = 'label'
+				elif 'tl3-veto-desc' in classes:
+					self._veto_field = 'desc'
+				elif 'tl3-veto-value' in classes:
+					self._veto_field = 'value'
+
+		# 5. 头部与状态文本
 		if self._inside_class('user-menu-info'):
 			if tag == 'div' and self._stack and 'user-menu-info' in self._stack[-1][1]:
 				self._user_menu_div_index += 1
@@ -727,10 +1074,25 @@ class _ConnectHTMLParser(HTMLParser):
 				self._capture_target = 'user'
 				self._capture_buf = []
 
+		if 'card-title' in classes and self._inside_class('card-header') and self.title is None:
+			self._capture_target = 'title'
+			self._capture_buf = []
+
+		if 'card-subtitle' in classes and self.subtitle is None:
+			self._capture_target = 'subtitle'
+			self._capture_buf = []
+
+		if ('status-met' in classes or 'status-unmet' in classes) and self.status_text is None:
+			self._capture_target = 'status'
+			self._capture_buf = []
+
 		if 'badge' in classes and self._inside_class('card-header') and self.badge is None:
 			self._capture_target = 'badge'
 			self._capture_buf = []
-			self.badge_met = 'badge-success' in classes or 'met' in classes
+			if 'badge-success' in classes or 'met' in classes:
+				self.badge_met = True
+			elif 'badge-danger' in classes or 'unmet' in classes:
+				self.badge_met = False
 
 		if tag == 'tr':
 			self._current_row = []
@@ -743,6 +1105,12 @@ class _ConnectHTMLParser(HTMLParser):
 	def handle_data(self, data: str) -> None:
 		if self._current_ring is not None and self._ring_field is not None:
 			self._current_ring[self._ring_field] += data
+		if self._current_bar is not None and self._bar_field is not None:
+			self._current_bar[self._bar_field] += data
+		if self._current_quota is not None and self._quota_field is not None:
+			self._current_quota[self._quota_field] += data
+		if self._current_veto is not None and self._in_veto_front and self._veto_field is not None:
+			self._current_veto[self._veto_field] += data
 		if self._capture_target is not None:
 			self._capture_buf.append(data)
 		if self._in_td:
@@ -772,11 +1140,74 @@ class _ConnectHTMLParser(HTMLParser):
 				self._current_ring = None
 				self._ring_field = None
 
+		if self._current_bar is not None:
+			if ('tl3-bar-label' in popped_classes and self._bar_field == 'label') or (
+				'tl3-bar-nums' in popped_classes and self._bar_field == 'nums'
+			):
+				self._bar_field = None
+			if 'tl3-bar-item' in popped_classes:
+				self.bars.append(
+					{
+						'label': self._current_bar['label'].strip(),
+						'nums': self._current_bar['nums'].strip(),
+						'met': self._current_bar['met'],
+					}
+				)
+				self._current_bar = None
+				self._bar_field = None
+
+		if self._current_quota is not None:
+			if ('tl3-quota-label' in popped_classes and self._quota_field == 'label') or (
+				'tl3-quota-nums' in popped_classes and self._quota_field == 'nums'
+			):
+				self._quota_field = None
+			if 'tl3-quota-card' in popped_classes:
+				self.quotas.append(
+					{
+						'label': self._current_quota['label'].strip(),
+						'nums': self._current_quota['nums'].strip(),
+						'met': self._current_quota['met'],
+					}
+				)
+				self._current_quota = None
+				self._quota_field = None
+
+		if self._current_veto is not None:
+			if (
+				('tl3-veto-label' in popped_classes and self._veto_field == 'label')
+				or ('tl3-veto-desc' in popped_classes and self._veto_field == 'desc')
+				or ('tl3-veto-value' in popped_classes and self._veto_field == 'value')
+			):
+				self._veto_field = None
+			if 'tl3-veto-front' in popped_classes:
+				self._in_veto_front = False
+			if 'tl3-veto-item' in popped_classes:
+				self.vetos.append(
+					{
+						'label': self._current_veto['label'].strip(),
+						'desc': self._current_veto['desc'].strip(),
+						'value': self._current_veto['value'].strip(),
+						'met': self._current_veto['met'],
+					}
+				)
+				self._current_veto = None
+				self._veto_field = None
+				self._in_veto_front = False
+
 		if self._capture_target == 'user' and 'text-primary' in popped_classes:
 			self.user = ''.join(self._capture_buf).strip() or None
 			self._capture_target = None
 		elif self._capture_target == 'trust' and tag == 'div':
 			self.trust_text = ''.join(self._capture_buf).strip() or None
+			self._capture_target = None
+		elif self._capture_target == 'title' and 'card-title' in popped_classes:
+			self.title = ''.join(self._capture_buf).strip() or None
+			self._capture_target = None
+		elif self._capture_target == 'subtitle' and 'card-subtitle' in popped_classes:
+			self.subtitle = ''.join(self._capture_buf).strip() or None
+			self._capture_target = None
+		elif self._capture_target == 'status' and ('status-met' in popped_classes or 'status-unmet' in popped_classes):
+			self.status_text = ''.join(self._capture_buf).strip() or None
 			self._capture_target = None
 		elif self._capture_target == 'badge' and 'badge' in popped_classes:
 			self.badge = ''.join(self._capture_buf).strip() or None
@@ -801,6 +1232,12 @@ def parse_connect_html(html: str) -> ConnectProgress | None:
 	return parse_connect_snapshot(
 		{
 			'rings': parser.rings,
+			'bars': parser.bars,
+			'quotas': parser.quotas,
+			'vetos': parser.vetos,
+			'title': parser.title,
+			'subtitle': parser.subtitle,
+			'statusText': parser.status_text,
 			'user': parser.user,
 			'trustText': parser.trust_text,
 			'badge': parser.badge,
@@ -1191,6 +1628,30 @@ async def browse_linuxdo_topics(
 	return stats, visited
 
 
+async def _try_click_cf_turnstile(page: Page) -> bool:
+	"""检测 Cloudflare Turnstile 验证框并尝试点击复选框区域。"""
+	try:
+		for selector in (
+			'iframe[src*="challenges.cloudflare.com"]',
+			'iframe[title*="Cloudflare"]',
+			'iframe[title*="challenge"]',
+		):
+			iframe = page.locator(selector).first
+			if await iframe.count() == 0 or not await iframe.is_visible():
+				continue
+			box = await iframe.bounding_box()
+			if not box or box['width'] <= 0 or box['height'] <= 0:
+				continue
+			# Turnstile 复选框通常位于 iframe 左侧约 28~35px、垂直居中位置
+			click_x = box['x'] + min(32.0, box['width'] * 0.15)
+			click_y = box['y'] + box['height'] / 2.0
+			await page.mouse.click(click_x, click_y)
+			return True
+	except Exception:  # nosec B110
+		pass
+	return False
+
+
 async def fetch_connect_progress(
 	page: Page,
 	*,
@@ -1206,19 +1667,47 @@ async def fetch_connect_progress(
 		return None
 
 	deadline = time.monotonic() + min(timeout_ms / 1000.0, 25.0)
+	turnstile_clicked = False
+	reloaded = False
+	saw_cf_challenge = False
+
 	while time.monotonic() < deadline:
 		try:
 			snapshot = await page.evaluate(_CONNECT_SNAPSHOT_JS)
 			progress = parse_connect_snapshot(snapshot)
 			if progress is not None:
-				print(f'[INFO] {account_name}: Connect 进度解析成功 (模式: {progress.source})')
+				print(
+					f'[INFO] {account_name}: Connect 进度解析成功 '
+					f'(模式: {progress.source}, 指标数: {len(progress.metrics)})'
+				)
 				return progress
 		except Exception:  # nosec B110
 			pass
+
+		if not turnstile_clicked:
+			if await _try_click_cf_turnstile(page):
+				saw_cf_challenge = True
+				turnstile_clicked = True
+				print(f'[INFO] {account_name}: 检测到 connect.linux.do Cloudflare 验证框，已尝试点击验证')
+				await asyncio.sleep(3.0)
+				continue
+
+		if not reloaded and (deadline - time.monotonic()) < 10.0:
+			reloaded = True
+			try:
+				title = await page.title()
+				if CF_CHALLENGE_RE.search(title or ''):
+					saw_cf_challenge = True
+				await page.reload(wait_until='domcontentloaded', timeout=10_000)
+			except Exception:  # nosec B110
+				pass
+
 		await asyncio.sleep(1.0)
 
 	try:
 		html = await page.content()
+		if CF_CHALLENGE_RE.search(html or ''):
+			saw_cf_challenge = True
 		progress = parse_connect_html(html)
 		if progress is not None:
 			return progress
@@ -1226,36 +1715,79 @@ async def fetch_connect_progress(
 		pass
 
 	await save_login_screenshot(page, 'linuxdo', account_name, 'connect-unavailable')
-	print(f'[WARN] {account_name}: 未能解析到 connect.linux.do 进度（新号可能暂无数据或被 CF 拦截）')
+	if saw_cf_challenge:
+		print(f'[WARN] {account_name}: connect.linux.do 被 Cloudflare 人机验证拦截（建议开启代理或稍后重试）')
+	else:
+		print(f'[WARN] {account_name}: 未能解析到 connect.linux.do 进度（新号可能暂无数据或页面未加载完成）')
 	return None
 
 
+def _format_single_metric(metric: ConnectMetric) -> str:
+	label = f'{metric.label} ({metric.desc})' if metric.desc else metric.label
+	target_part = f' / {metric.target}' if metric.target else ''
+
+	if metric.kind in {'quota', 'veto'}:
+		if metric.met is True:
+			suffix = ' ✅'
+		elif metric.met is False:
+			suffix = ' ❌'
+		else:
+			suffix = ''
+		return f'      - {label}: {metric.current}{target_part}{suffix}'
+
+	suffix = ''
+	if metric.met is True:
+		suffix = ' ✅'
+	elif metric.target:
+		cur_num = _parse_number(metric.current)
+		tgt_num = _parse_number(metric.target)
+		if cur_num is not None and tgt_num and tgt_num > 0:
+			pct = min(100, round((cur_num / tgt_num) * 100))
+			suffix = f' ({pct}%)'
+	elif metric.met is False:
+		suffix = ' ❌'
+
+	return f'      - {label}: {metric.current}{target_part}{suffix}'
+
+
 def format_connect_progress(progress: ConnectProgress) -> list[str]:
-	"""将 ConnectProgress 格式化为可读文本行。"""
+	"""将 ConnectProgress 按分组完整格式化为可读文本行（不省略任何指标）。"""
 	lines: list[str] = []
 	header_parts: list[str] = []
 	if progress.user:
 		header_parts.append(progress.user)
 	if progress.trust_level:
 		header_parts.append(f'信任级别 {progress.trust_level}')
+	elif progress.title:
+		header_parts.append(progress.title)
 	if progress.badge:
 		header_parts.append(progress.badge)
 	if header_parts:
 		lines.append('  Connect: ' + ' · '.join(header_parts))
+	if progress.subtitle:
+		lines.append(f'    {progress.subtitle}')
 
-	for metric in progress.metrics:
-		suffix = ''
-		if metric.met is True:
-			suffix = ' ✅'
-		elif metric.target:
-			cur_num = _parse_number(metric.current)
-			tgt_num = _parse_number(metric.target)
-			if cur_num is not None and tgt_num and tgt_num > 0:
-				pct = min(100, round((cur_num / tgt_num) * 100))
-				suffix = f' ({pct}%)'
+	has_sections = any(metric.section for metric in progress.metrics)
+	if not has_sections:
+		for metric in progress.metrics:
+			lines.append(_format_single_metric(metric).replace('      -', '    -', 1))
+	else:
+		section_order: list[str] = []
+		grouped: dict[str, list[ConnectMetric]] = {}
+		for metric in progress.metrics:
+			sec = metric.section or '其他'
+			if sec not in grouped:
+				section_order.append(sec)
+				grouped[sec] = []
+			grouped[sec].append(metric)
 
-		target_part = f' / {metric.target}' if metric.target else ''
-		lines.append(f'    - {metric.label}: {metric.current}{target_part}{suffix}')
+		for sec in section_order:
+			lines.append(f'    [{sec}]')
+			for metric in grouped[sec]:
+				lines.append(_format_single_metric(metric))
+
+	if progress.status_text:
+		lines.append(f'    状态: {progress.status_text}')
 	return lines
 
 
