@@ -985,3 +985,126 @@ async def test_connect_failure_reason_shown_in_notification(monkeypatch):
 	)
 	assert '浏览任务: 已关闭' in formatted
 	assert 'Connect: 获取失败（被 Cloudflare 人机验证拦截' in formatted
+
+
+@pytest.mark.asyncio
+async def test_login_with_form_handles_turnstile_and_session_diagnostics(monkeypatch):
+	monkeypatch.setattr(linuxdo.asyncio, 'sleep', AsyncMock())
+	monkeypatch.setattr(linuxdo, 'save_login_screenshot', AsyncMock())
+
+	class FakeLocator:
+		def __init__(self, on_click=None):
+			self.value = ''
+			self.clicks = 0
+			self._on_click = on_click
+
+		@property
+		def first(self):
+			return self
+
+		async def wait_for(self, **kwargs):
+			return None
+
+		async def fill(self, value):
+			self.value = value
+
+		async def input_value(self, **kwargs):
+			return self.value
+
+		async def click(self):
+			self.clicks += 1
+			if self._on_click:
+				await self._on_click()
+
+		async def is_visible(self):
+			return True
+
+		async def is_disabled(self):
+			return False
+
+	class FakeLoginPage:
+		def __init__(self, *, mode: str):
+			self.mode = mode
+			self.url = 'https://linux.do/login'
+			self.listeners: list = []
+			self.logged_in = False
+			self.turnstile_solved = False
+			self.user_input = FakeLocator()
+			self.pass_input = FakeLocator()
+			self.submit_btn = FakeLocator(on_click=self._on_submit)
+
+		def on(self, event, cb):
+			if event == 'response':
+				self.listeners.append(cb)
+
+		def remove_listener(self, event, cb):
+			if event == 'response' and cb in self.listeners:
+				self.listeners.remove(cb)
+
+		async def _on_submit(self):
+			if self.mode == 'turnstile_ok' and self.turnstile_solved:
+				self.logged_in = True
+			elif self.mode == '2fa':
+				resp = SimpleNamespace(
+					url='https://linux.do/session',
+					status=200,
+					request=SimpleNamespace(method='POST'),
+					json=AsyncMock(return_value={'totp_enabled': True}),
+				)
+				for cb in list(self.listeners):
+					await cb(resp)
+
+		async def goto(self, url, **kwargs):
+			return None
+
+		async def wait_for_load_state(self, *args, **kwargs):
+			return None
+
+		async def wait_for_function(self, *args, **kwargs):
+			return True
+
+		def locator(self, selector):
+			if 'login-account-name' in selector:
+				return self.user_input
+			if 'login-account-password' in selector:
+				return self.pass_input
+			return self.submit_btn
+
+		async def evaluate(self, script, *args):
+			if 'current.json' in script:
+				return {'loggedIn': self.logged_in, 'username': 'alice' if self.logged_in else None}
+			if 'cf-turnstile-response' in script and 'hasSecondFactor' not in script:
+				return self.turnstile_solved
+			if 'hasSecondFactor' in script:
+				return {
+					'alerts': [],
+					'hasSecondFactor': False,
+					'hasCaptcha': True,
+					'turnstileSolved': self.turnstile_solved,
+					'submitDisabled': False,
+				}
+			return None
+
+	# 1. 登录页存在人机验证框：点击验证通过后提交成功
+	page_ok = FakeLoginPage(mode='turnstile_ok')
+
+	async def fake_click_turnstile(p):
+		p.turnstile_solved = True
+		return True
+
+	monkeypatch.setattr(linuxdo, '_try_click_cf_turnstile', fake_click_turnstile)
+	account = LinuxDoAccount(name='主号', username='alice', password='secret')
+	ok, user, err = await linuxdo._login_with_form(cast('Page', page_ok), account, 5000)
+	assert ok is True
+	assert user == 'alice'
+	assert err is None
+	assert page_ok.submit_btn.clicks == 1
+	assert page_ok.listeners == []
+
+	# 2. 服务端返回 2FA 要求时立刻识别并给出明确原因
+	page_2fa = FakeLoginPage(mode='2fa')
+	monkeypatch.setattr(linuxdo, '_try_click_cf_turnstile', AsyncMock(return_value=False))
+	ok2, user2, err2 = await linuxdo._login_with_form(cast('Page', page_2fa), account, 5000)
+	assert ok2 is False
+	assert user2 is None
+	assert err2 is not None and '2FA' in err2

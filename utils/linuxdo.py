@@ -1441,8 +1441,155 @@ async def _add_linuxdo_cookies(context: BrowserContext, cookies_dict: dict[str, 
 	return len(cookie_items)
 
 
+async def _fill_form_input_verified(locator: Any, value: str) -> None:
+	"""填写表单输入并校验值是否已写入（防止拟人 fill 未触发 Ember 输入绑定）。"""
+	await locator.fill(value)
+	if not hasattr(locator, 'input_value'):
+		return
+	try:
+		if await locator.input_value(timeout=2000) == value:
+			return
+	except Exception:
+		return
+	try:
+		await locator.evaluate(
+			"""(el, v) => {
+				const setter = Object.getOwnPropertyDescriptor(
+					window.HTMLInputElement.prototype, 'value'
+				)?.set;
+				setter?.call(el, v);
+				el.dispatchEvent(new Event('input', { bubbles: true }));
+				el.dispatchEvent(new Event('change', { bubbles: true }));
+			}""",
+			value,
+		)
+	except Exception:  # nosec B110
+		pass
+
+
+async def _wait_for_turnstile_token(page: Page, max_wait_s: float = 8.0) -> bool:
+	"""轮询检查页面 Turnstile 隐藏 token 是否已生成。"""
+	end = time.monotonic() + max_wait_s
+	while time.monotonic() < end:
+		try:
+			solved = bool(
+				await page.evaluate(
+					"""() => {
+						const inputs = document.querySelectorAll(
+							'input[name="cf-turnstile-response"], input[name*="turnstile"]'
+						);
+						for (const inp of inputs) {
+							if (inp.value && inp.value.trim().length > 10) return true;
+						}
+						return false;
+					}"""
+				)
+			)
+			if solved:
+				return True
+		except Exception:  # nosec B110
+			pass
+		await asyncio.sleep(0.5)
+	return False
+
+
+async def _inspect_login_page_state(page: Page) -> dict[str, Any]:
+	"""采集脱敏后的登录页诊断信息（不含密码/token），用于定位表单提交卡点。"""
+	try:
+		state = await page.evaluate(
+			"""() => {
+				const alerts = [...document.querySelectorAll(
+					'#modal-alert, .alert-error, .alert.alert-danger, [role="alert"], .popup-tip.bad'
+				)]
+					.map((el) => (el.innerText || '').trim())
+					.filter(Boolean);
+				const hasSecondFactor = Boolean(
+					document.querySelector('#login-second-factor, input[name="second_factor_token"], .second-factor')
+				);
+				const captchaIframes = [...document.querySelectorAll('iframe')]
+					.map((f) => (f.src || f.title || '').toLowerCase())
+					.filter((s) => /turnstile|cloudflare|hcaptcha|recaptcha|captcha|challenge/.test(s));
+				const turnstileInput = document.querySelector('input[name="cf-turnstile-response"]');
+				const hasTurnstileEl = Boolean(
+					turnstileInput || document.querySelector('.cf-turnstile, #turnstile-wrapper, [id*="turnstile"]')
+				);
+				const turnstileSolved = Boolean(turnstileInput && turnstileInput.value && turnstileInput.value.trim().length > 10);
+				const submitBtn = document.querySelector('#login-button, button[type="submit"].btn-primary');
+				const submitDisabled = Boolean(submitBtn && submitBtn.disabled);
+				return {
+					alerts: alerts.slice(0, 2),
+					hasSecondFactor,
+					hasCaptcha: hasTurnstileEl || captchaIframes.length > 0,
+					turnstileSolved,
+					submitDisabled,
+				};
+			}"""
+		)
+		if isinstance(state, dict):
+			return state
+	except Exception:  # nosec B110
+		pass
+	return {}
+
+
+class _LoginSessionCapture:
+	"""监听 Discourse POST /session 登录响应（仅记录状态码与脱敏错误/2FA 字段）。"""
+
+	def __init__(self, page: Page) -> None:
+		self._page = page
+		self.statuses: list[int] = []
+		self.error_text: str | None = None
+		self.requires_2fa = False
+		self._attached = False
+		self._on_response = self._handle_response
+
+	def attach(self) -> None:
+		if hasattr(self._page, 'on'):
+			try:
+				self._page.on('response', self._on_response)
+				self._attached = True
+			except Exception:  # nosec B110
+				pass
+
+	def detach(self) -> None:
+		if self._attached and hasattr(self._page, 'remove_listener'):
+			try:
+				self._page.remove_listener('response', self._on_response)
+			except Exception:  # nosec B110
+				pass
+			self._attached = False
+
+	async def _handle_response(self, response: Any) -> None:
+		try:
+			url = str(getattr(response, 'url', '') or '')
+			path = urlsplit(url).path.rstrip('/')
+			if path not in {'/session', '/session.json'}:
+				return
+			request = getattr(response, 'request', None)
+			method = str(getattr(request, 'method', '') or '').upper()
+			if method != 'POST':
+				return
+			status = int(getattr(response, 'status', 0) or 0)
+			if status > 0:
+				self.statuses.append(status)
+			if hasattr(response, 'json'):
+				data = await response.json()
+				if isinstance(data, dict):
+					if data.get('totp_enabled') or data.get('security_key_challenge') or data.get('backup_enabled'):
+						self.requires_2fa = True
+					err = data.get('error') or data.get('reason')
+					if isinstance(err, str) and err.strip():
+						self.error_text = err.strip()[:160]
+					elif isinstance(data.get('errors'), list) and data['errors']:
+						first = str(data['errors'][0]).strip()
+						if first:
+							self.error_text = first[:160]
+		except Exception:  # nosec B110
+			pass
+
+
 async def _login_with_form(page: Page, account: LinuxDoAccount, timeout_ms: int) -> tuple[bool, str | None, str | None]:
-	"""通过浏览器页面表单登录 Linux.do。"""
+	"""通过浏览器页面表单登录 Linux.do（支持 Turnstile 人机验证点击与 POST /session 响应诊断）。"""
 	assert account.username is not None and account.password is not None
 	print(f'[PROCESSING] {account.name}: 尝试使用账号密码通过浏览器登录 Linux.do...')
 	await page.goto(LINUXDO_LOGIN_URL, wait_until='domcontentloaded', timeout=timeout_ms)
@@ -1471,30 +1618,91 @@ async def _login_with_form(page: Page, account: LinuxDoAccount, timeout_ms: int)
 		await save_login_screenshot(page, 'linuxdo', account.name, 'login-form-missing')
 		return False, None, f'未找到登录表单: {exc}'
 
-	await user_input.fill(account.username)
-	await asyncio.sleep(random.uniform(0.3, 0.8))  # nosec B311
-	await pass_input.fill(account.password)
-	await asyncio.sleep(random.uniform(0.3, 0.8))  # nosec B311
-	await submit_btn.click()
+	capture = _LoginSessionCapture(page)
+	capture.attach()
+	try:
+		await _fill_form_input_verified(user_input, account.username)
+		await asyncio.sleep(random.uniform(0.3, 0.8))  # nosec B311
+		await _fill_form_input_verified(pass_input, account.password)
+		await asyncio.sleep(random.uniform(0.6, 1.2))  # nosec B311
 
-	deadline = time.monotonic() + min(timeout_ms / 1000.0, 25.0)
-	while time.monotonic() < deadline:
-		await asyncio.sleep(1.0)
-		logged_in, logged_user = await check_linuxdo_logged_in(page)
-		if logged_in:
-			return True, logged_user, None
-		try:
-			alert = page.locator('#modal-alert, .alert-error').first
-			if await alert.is_visible():
-				alert_text = (await alert.inner_text()).strip()
+		# 若输入完账密后页面已出现人机验证框，先尝试点击验证并等待 token 生成
+		turnstile_clicks = 0
+		last_turnstile_at = 0.0
+		if await _try_click_cf_turnstile(page):
+			turnstile_clicks += 1
+			last_turnstile_at = time.monotonic()
+			print(f'[INFO] {account.name}: 登录页检测到人机验证框，已尝试点击验证 ({turnstile_clicks}/3)')
+			await _wait_for_turnstile_token(page, max_wait_s=8.0)
+
+		await submit_btn.click()
+
+		deadline = time.monotonic() + min(timeout_ms / 1000.0, 40.0)
+		while time.monotonic() < deadline:
+			await asyncio.sleep(1.0)
+			logged_in, logged_user = await check_linuxdo_logged_in(page)
+			if logged_in:
+				return True, logged_user, None
+
+			if capture.requires_2fa:
+				await save_login_screenshot(page, 'linuxdo', account.name, 'login-2fa-required')
+				return False, None, '账号开启了 2FA 两步验证，无法通过纯账号密码自动登录'
+
+			state = await _inspect_login_page_state(page)
+			if state.get('hasSecondFactor'):
+				await save_login_screenshot(page, 'linuxdo', account.name, 'login-2fa-required')
+				return False, None, '页面要求输入 2FA 两步验证码，无法通过纯账号密码自动登录'
+
+			alerts = state.get('alerts')
+			if isinstance(alerts, list) and alerts:
+				alert_text = ' | '.join(str(a) for a in alerts if a)[:160]
 				if alert_text:
 					await save_login_screenshot(page, 'linuxdo', account.name, 'login-rejected')
 					return False, None, f'账号密码登录被拒绝: {alert_text}'
-		except Exception:  # nosec B110
-			pass
 
-	await save_login_screenshot(page, 'linuxdo', account.name, 'login-timeout')
-	return False, None, '提交登录表单后未能验证会话（可能触发验证码或 2FA）'
+			if capture.error_text and not any(
+				kw in capture.error_text.lower() for kw in ('captcha', 'turnstile', 'verify', '验证')
+			):
+				await save_login_screenshot(page, 'linuxdo', account.name, 'login-rejected')
+				return False, None, f'账号密码登录被拒绝: {capture.error_text}'
+
+			# 点击提交后才弹出人机验证，或先前验证尚未通过时，尝试再次点击验证并补点提交
+			now = time.monotonic()
+			if turnstile_clicks < 3 and (now - last_turnstile_at) >= 6.0 and not state.get('turnstileSolved'):
+				if await _try_click_cf_turnstile(page):
+					turnstile_clicks += 1
+					last_turnstile_at = time.monotonic()
+					print(f'[INFO] {account.name}: 登录后检测到人机验证框，已尝试点击验证 ({turnstile_clicks}/3)')
+					solved = await _wait_for_turnstile_token(page, max_wait_s=6.0)
+					if solved or not capture.statuses:
+						try:
+							if await submit_btn.is_visible() and not await submit_btn.is_disabled():
+								await submit_btn.click()
+						except Exception:  # nosec B110
+							pass
+
+		await save_login_screenshot(page, 'linuxdo', account.name, 'login-timeout')
+		final_state = await _inspect_login_page_state(page)
+		final_title = await _safe_page_title(page)
+		final_url = _redact_url_for_log(str(getattr(page, 'url', '') or ''))
+		diag_parts: list[str] = []
+		if final_state.get('hasCaptcha') or turnstile_clicks > 0:
+			solved_flag = '已通过' if final_state.get('turnstileSolved') else '未通过'
+			diag_parts.append(f'人机验证{solved_flag}(点击{turnstile_clicks}次)')
+		if capture.statuses:
+			diag_parts.append(f'POST /session={capture.statuses}')
+		if capture.error_text:
+			diag_parts.append(f'返回: {capture.error_text}')
+		if final_state.get('submitDisabled'):
+			diag_parts.append('登录按钮处于禁用状态')
+		if final_title:
+			diag_parts.append(f'title={final_title!r}')
+		if final_url:
+			diag_parts.append(f'url={final_url}')
+		detail = '；'.join(diag_parts) if diag_parts else '未收到登录成功会话'
+		return False, None, f'账号密码登录超时（{detail}）'
+	finally:
+		capture.detach()
 
 
 async def ensure_linuxdo_login(
