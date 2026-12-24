@@ -450,6 +450,7 @@ class BrowseStats:
 	topics_read: int = 0
 	posts_seen: int = 0
 	likes_given: int = 0
+	timings_sent: int = 0
 	elapsed_seconds: float = 0.0
 	stopped_reason: str = ''
 
@@ -635,6 +636,17 @@ def load_linuxdo_accounts() -> list[LinuxDoAccount] | None:
 	password = os.getenv('LINUXDO_PASSWORD', '') or None
 
 	if cookies_str:
+		stripped_cookies = cookies_str.strip()
+		if stripped_cookies.startswith(('[', '{')):
+			try:
+				json.loads(stripped_cookies)
+			except json.JSONDecodeError as exc:
+				print(
+					f'ERROR: LINUXDO_COOKIES 检测到 JSON 格式但解析失败: {exc}。'
+					'请检查是否包含未转义的英文双引号（建议只保留 _t 和 _forum_session）或多余逗号；多账号请使用 LINUXDO_ACCOUNTS'
+				)
+				return None
+
 		multi_accounts = _try_parse_multi_accounts_from_cookies_env(cookies_str, default_use_proxy)
 		if multi_accounts is not None:
 			print(
@@ -1446,6 +1458,131 @@ async def _try_like_topic(page: Page, account_name: str) -> bool:
 	return False
 
 
+class _TopicTimingsTracker:
+	"""监听页面真实发出的 Discourse POST /topics/timings 响应，用于观测楼层阅读是否被记账。"""
+
+	def __init__(self, page: Page) -> None:
+		self._page = page
+		self.count = 0
+		self.event = asyncio.Event()
+		self._attached = False
+		self._on_response = self._handle_response
+
+	@property
+	def attached(self) -> bool:
+		return self._attached
+
+	def attach(self) -> None:
+		if hasattr(self._page, 'on'):
+			try:
+				self._page.on('response', self._on_response)
+				self._attached = True
+			except Exception:  # nosec B110
+				pass
+
+	def detach(self) -> None:
+		if self._attached and hasattr(self._page, 'remove_listener'):
+			try:
+				self._page.remove_listener('response', self._on_response)
+			except Exception:  # nosec B110
+				pass
+			self._attached = False
+
+	def _handle_response(self, response: Any) -> None:
+		try:
+			url = str(getattr(response, 'url', '') or '')
+			if '/topics/timings' not in url:
+				return
+			request = getattr(response, 'request', None)
+			method = str(getattr(request, 'method', 'POST') or 'POST').upper()
+			status = int(getattr(response, 'status', 0) or 0)
+			if method == 'POST' and 200 <= status < 300:
+				self.count += 1
+				self.event.set()
+		except Exception:  # nosec B110
+			pass
+
+
+async def _activate_reading_focus(page: Page) -> None:
+	"""激活标签页焦点并轻移鼠标，让 Discourse ScreenTrack 识别为真实活跃阅读。"""
+	if hasattr(page, 'bring_to_front'):
+		try:
+			await page.bring_to_front()
+		except Exception:  # nosec B110
+			pass
+	mouse = getattr(page, 'mouse', None)
+	if mouse is not None and hasattr(mouse, 'move'):
+		try:
+			x = random.randint(480, 960)  # nosec B311
+			y = random.randint(260, 560)  # nosec B311
+			await mouse.move(x, y)
+		except Exception:  # nosec B110
+			pass
+
+
+async def _scroll_like_human(page: Page, step: int) -> None:
+	"""优先使用真实鼠标滚轮滚动并穿插轻微鼠标移动，触发 Discourse 阅读追踪器；不可用时回退 scrollBy。"""
+	mouse = getattr(page, 'mouse', None)
+	if mouse is not None and hasattr(mouse, 'wheel'):
+		try:
+			if hasattr(mouse, 'move') and random.random() < 0.35:  # nosec B311
+				await mouse.move(random.randint(420, 1080), random.randint(220, 680))  # nosec B311
+			await mouse.wheel(0, step)
+			return
+		except Exception:  # nosec B110
+			pass
+	await page.evaluate('(s) => window.scrollBy({ top: s, behavior: "smooth" })', step)
+
+
+async def _flush_topic_timings_via_spa(page: Page, tracker: _TopicTimingsTracker, timeout_s: float = 3.5) -> None:
+	"""通过 Discourse 站内 SPA 路由切换离开话题，触发前端 ScreenTrack 自动 flush /topics/timings。"""
+	before_count = tracker.count
+	tracker.event.clear()
+
+	# 1. 点击头部 Logo / 首页链接，触发 Ember 路由 willTransition -> screenTrack.flush()
+	navigated_spa = False
+	try:
+		navigated_spa = bool(
+			await page.evaluate(
+				"""() => {
+					const selectors = [
+						'header .title a[href="/"]',
+						'header a#site-logo',
+						'.d-header .title a',
+						'a[data-auto-route="true"][href="/"]',
+					];
+					for (const sel of selectors) {
+						const el = document.querySelector(sel);
+						if (el && typeof el.click === 'function') {
+							el.click();
+							return true;
+						}
+					}
+					return false;
+				}"""
+			)
+		)
+	except Exception:  # nosec B110
+		navigated_spa = False
+
+	if not tracker.attached:
+		return
+
+	if navigated_spa:
+		try:
+			await asyncio.wait_for(tracker.event.wait(), timeout=timeout_s)
+			return
+		except TimeoutError:
+			pass
+
+	# 2. 若未触发过上报且未能通过 SPA 点击触发，短等一次后台上报窗口
+	if tracker.count == before_count and before_count == 0:
+		try:
+			await asyncio.wait_for(tracker.event.wait(), timeout=min(1.5, timeout_s))
+		except TimeoutError:
+			pass
+
+
 async def read_single_topic(
 	page: Page,
 	topic_url: str,
@@ -1454,63 +1591,78 @@ async def read_single_topic(
 	*,
 	account_name: str,
 	timeout_ms: int = 30_000,
+	timings_counter: list[int] | None = None,
 ) -> tuple[bool, int, bool]:
-	"""按 AutoReader 3.6 拟人节奏阅读单个话题。
+	"""按 AutoReader 3.6 拟人节奏阅读单个话题，并在离开前通过 SPA 路由触发 Discourse timings 上报。
 
 	返回: (opened_ok, posts_seen, liked)
 	"""
+	tracker = _TopicTimingsTracker(page)
+	tracker.attach()
 	try:
-		await page.goto(topic_url, wait_until='domcontentloaded', timeout=timeout_ms)
-		ready = await wait_for_linuxdo_ready(page, timeout_ms)
-		if not ready:
+		try:
+			await page.goto(topic_url, wait_until='domcontentloaded', timeout=timeout_ms)
+			ready = await wait_for_linuxdo_ready(page, timeout_ms)
+			if not ready:
+				return False, 0, False
+		except Exception as exc:
+			print(f'[WARN] {account_name}: 打开话题失败 ({topic_url}): {exc}')
 			return False, 0, False
-	except Exception as exc:
-		print(f'[WARN] {account_name}: 打开话题失败 ({topic_url}): {exc}')
-		return False, 0, False
 
-	await asyncio.sleep(random.uniform(0.8, 1.8))  # nosec B311
-	liked = False
-	if settings.like_probability > 0 and random.random() < settings.like_probability:  # nosec B311
-		liked = await _try_like_topic(page, account_name)
+		await _activate_reading_focus(page)
+		await asyncio.sleep(random.uniform(0.8, 1.8))  # nosec B311
+		liked = False
+		if settings.like_probability > 0 and random.random() < settings.like_probability:  # nosec B311
+			liked = await _try_like_topic(page, account_name)
 
-	max_posts_seen = 0
-	for _ in range(settings.max_scrolls_per_topic):
-		if time.monotonic() >= deadline:
-			break
+		max_posts_seen = 0
+		for _ in range(settings.max_scrolls_per_topic):
+			if time.monotonic() >= deadline:
+				break
 
-		metrics = await page.evaluate(_TOPIC_METRICS_JS)
-		posts_now = int(metrics.get('posts', 0)) if isinstance(metrics, dict) else 0
-		scroll_height = int(metrics.get('scrollHeight', 0)) if isinstance(metrics, dict) else 0
-		at_bottom = bool(metrics.get('atBottom', False)) if isinstance(metrics, dict) else False
-		max_posts_seen = max(max_posts_seen, posts_now)
+			metrics = await page.evaluate(_TOPIC_METRICS_JS)
+			posts_now = int(metrics.get('posts', 0)) if isinstance(metrics, dict) else 0
+			scroll_height = int(metrics.get('scrollHeight', 0)) if isinstance(metrics, dict) else 0
+			at_bottom = bool(metrics.get('atBottom', False)) if isinstance(metrics, dict) else False
+			max_posts_seen = max(max_posts_seen, posts_now)
 
-		if at_bottom:
+			if at_bottom:
+				remaining = deadline - time.monotonic()
+				if remaining <= 0:
+					break
+				wait_s = min(settings.next_bottom_wait_seconds(), remaining)
+				await asyncio.sleep(wait_s)
+
+				after_metrics = await page.evaluate(_TOPIC_METRICS_JS)
+				after_posts = int(after_metrics.get('posts', 0)) if isinstance(after_metrics, dict) else 0
+				after_height = int(after_metrics.get('scrollHeight', 0)) if isinstance(after_metrics, dict) else 0
+				max_posts_seen = max(max_posts_seen, after_posts)
+
+				grew = after_height > scroll_height + 40 or after_posts > posts_now
+				if not grew:
+					break
+				continue
+
+			step = settings.next_scroll_step()
+			await _scroll_like_human(page, step)
+
 			remaining = deadline - time.monotonic()
 			if remaining <= 0:
 				break
-			wait_s = min(settings.next_bottom_wait_seconds(), remaining)
-			await asyncio.sleep(wait_s)
+			delay_s = min(settings.next_scroll_delay_seconds(), remaining)
+			await asyncio.sleep(delay_s)
 
-			after_metrics = await page.evaluate(_TOPIC_METRICS_JS)
-			after_posts = int(after_metrics.get('posts', 0)) if isinstance(after_metrics, dict) else 0
-			after_height = int(after_metrics.get('scrollHeight', 0)) if isinstance(after_metrics, dict) else 0
-			max_posts_seen = max(max_posts_seen, after_posts)
+		if max_posts_seen > 0 and time.monotonic() < deadline + 5.0:
+			await _flush_topic_timings_via_spa(page, tracker)
 
-			grew = after_height > scroll_height + 40 or after_posts > posts_now
-			if not grew:
-				break
-			continue
-
-		step = settings.next_scroll_step()
-		await page.evaluate('(s) => window.scrollBy({ top: s, behavior: "smooth" })', step)
-
-		remaining = deadline - time.monotonic()
-		if remaining <= 0:
-			break
-		delay_s = min(settings.next_scroll_delay_seconds(), remaining)
-		await asyncio.sleep(delay_s)
-
-	return True, max_posts_seen, liked
+		if timings_counter is not None:
+			timings_counter.append(tracker.count)
+		debug_print(
+			f'[INFO] {account_name}: 话题阅读结束 (加载 {max_posts_seen} 楼, /topics/timings 上报 {tracker.count} 次)'
+		)
+		return True, max_posts_seen, liked
+	finally:
+		tracker.detach()
 
 
 async def _collect_unread_topics(
@@ -1598,6 +1750,7 @@ async def browse_linuxdo_topics(
 
 		title_preview = (topic['title'] or topic['id'])[:40]
 		print(f'[PROCESSING] {account_name}: 阅读话题 ({idx}/{sample_count}) #{topic["id"]} {title_preview}')
+		topic_timings: list[int] = []
 		opened, posts_seen, liked = await read_single_topic(
 			page,
 			topic['url'],
@@ -1605,10 +1758,12 @@ async def browse_linuxdo_topics(
 			deadline,
 			account_name=account_name,
 			timeout_ms=timeout_ms,
+			timings_counter=topic_timings,
 		)
 		if opened:
 			stats.topics_read += 1
 			stats.posts_seen += posts_seen
+			stats.timings_sent += sum(topic_timings)
 			if liked:
 				stats.likes_given += 1
 			visited = record_visited_topic(visited, topic['id'])
@@ -1623,7 +1778,7 @@ async def browse_linuxdo_topics(
 	stats.elapsed_seconds = time.monotonic() - started_at
 	print(
 		f'[SUCCESS] {account_name}: 阅读完成 ({stats.topics_read} 篇话题, '
-		f'已加载 {stats.posts_seen} 楼, 耗时 {stats.elapsed_seconds:.1f}s)'
+		f'已加载 {stats.posts_seen} 楼, timings 上报 {stats.timings_sent} 次, 耗时 {stats.elapsed_seconds:.1f}s)'
 	)
 	return stats, visited
 
@@ -1810,9 +1965,11 @@ def format_linuxdo_result(result: LinuxDoRunResult) -> str:
 			lines.append('  浏览任务: 已关闭')
 		else:
 			browse_line = (
-				f'  浏览任务: 阅读 {result.browse_stats.topics_read} 篇话题 / '
-				f'{result.browse_stats.posts_seen} 楼 ({result.browse_stats.elapsed_seconds:.0f}s)'
+				f'  浏览任务: 阅读 {result.browse_stats.topics_read} 篇话题 / {result.browse_stats.posts_seen} 楼'
 			)
+			if result.browse_stats.timings_sent > 0:
+				browse_line += f' / 上报 {result.browse_stats.timings_sent} 次'
+			browse_line += f' ({result.browse_stats.elapsed_seconds:.0f}s)'
 			if result.browse_stats.likes_given > 0:
 				browse_line += f' / 点赞 {result.browse_stats.likes_given}'
 			lines.append(browse_line)

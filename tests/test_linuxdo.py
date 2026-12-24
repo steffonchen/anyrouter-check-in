@@ -672,6 +672,108 @@ def test_load_linuxdo_accounts_multi_from_cookies_env(monkeypatch):
 	assert accounts4[0].parsed_cookies() == {'_t': 'ext_t', '_forum_session': 'ext_s'}
 
 
+def test_broken_json_in_linuxdo_cookies_fails_loudly(monkeypatch, capsys):
+	_clear_linuxdo_env(monkeypatch)
+	broken_json = '[{"name": "号1", "cookies": "_t=a; g_state={"i_l":0}"}, {"name": "号2", "cookies": "_t=b"}]'
+	monkeypatch.setenv('LINUXDO_COOKIES', broken_json)
+
+	assert load_linuxdo_accounts() is None
+	out = capsys.readouterr().out
+	assert 'JSON 格式但解析失败' in out
+
+
+@pytest.mark.asyncio
+async def test_read_single_topic_uses_wheel_and_tracks_spa_timings(monkeypatch):
+	monkeypatch.setattr(linuxdo.asyncio, 'sleep', AsyncMock())
+
+	class FakeMouse:
+		def __init__(self):
+			self.moves: list[tuple[int, int]] = []
+			self.wheels: list[tuple[int, int]] = []
+
+		async def move(self, x, y):
+			self.moves.append((x, y))
+
+		async def wheel(self, dx, dy):
+			self.wheels.append((dx, dy))
+
+	class FakePage:
+		def __init__(self):
+			self.mouse = FakeMouse()
+			self.listeners: list = []
+			self.brought_to_front = False
+			self.spa_clicked = False
+			self.metric_calls = 0
+
+		async def bring_to_front(self):
+			self.brought_to_front = True
+
+		def on(self, event, cb):
+			if event == 'response':
+				self.listeners.append(cb)
+
+		def remove_listener(self, event, cb):
+			if event == 'response' and cb in self.listeners:
+				self.listeners.remove(cb)
+
+		async def goto(self, url, **kwargs):
+			return None
+
+		async def wait_for_load_state(self, *args, **kwargs):
+			return None
+
+		async def wait_for_function(self, *args, **kwargs):
+			return True
+
+		async def evaluate(self, script, *args):
+			if '.topic-post' in script:
+				self.metric_calls += 1
+				if self.metric_calls == 1:
+					return {'posts': 4, 'scrollHeight': 2000, 'atBottom': False}
+				return {'posts': 6, 'scrollHeight': 2000, 'atBottom': True}
+			if 'data-auto-route' in script:
+				self.spa_clicked = True
+				resp = SimpleNamespace(
+					url='https://linux.do/topics/timings',
+					status=200,
+					request=SimpleNamespace(method='POST'),
+				)
+				for cb in list(self.listeners):
+					cb(resp)
+				return True
+			return None
+
+	page = FakePage()
+	timings_counter: list[int] = []
+	settings = LinuxDoBrowseSettings(max_scrolls_per_topic=5, like_probability=0.0)
+	opened, posts, liked = await read_single_topic(
+		cast('Page', page),
+		'https://linux.do/t/topic/555',
+		settings,
+		deadline=linuxdo.time.monotonic() + 60.0,
+		account_name='主号',
+		timings_counter=timings_counter,
+	)
+
+	assert opened is True
+	assert posts == 6
+	assert liked is False
+	assert page.brought_to_front is True
+	assert len(page.mouse.wheels) >= 1
+	assert page.spa_clicked is True
+	assert timings_counter == [1]
+	assert page.listeners == []
+
+	formatted = format_linuxdo_result(
+		LinuxDoRunResult(
+			account_name='主号',
+			success=True,
+			browse_stats=BrowseStats(topics_read=1, posts_seen=6, timings_sent=1, elapsed_seconds=15.0),
+		)
+	)
+	assert '阅读 1 篇话题 / 6 楼 / 上报 1 次 (15s)' in formatted
+
+
 def test_parse_connect_snapshot_handles_partial_and_badge_text():
 	snap = {
 		'user': 'bob',
